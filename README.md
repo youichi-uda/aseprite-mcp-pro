@@ -55,7 +55,12 @@ This repository contains the Aseprite Lua extension. To use it, you need the MCP
 
 Get the complete package with the MCP server at:
 
-**[Buy Me a Coffee](https://buymeacoffee.com/)** (coming soon)
+- **[itch.io](https://y1uda.itch.io/aseprite-mcp-pro)** ($10 once, updates included)
+- **[BOOTH](https://abyo-software.booth.pm/items/9326319)** (¥1,500)
+
+Tested on Windows 11 with Aseprite 1.3.18.6. Version 1.3.2 was also tested on Linux. macOS has not been tested.
+
+Update the extension and the server together. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Godot Integration
 
@@ -67,7 +72,7 @@ Works alongside [Godot MCP Pro](https://godot-mcp.abyo.net/) for a complete AI-d
 
 ## Related Projects
 
-- [Godot MCP Pro](https://godot-mcp.abyo.net/) — AI-powered Godot development (190 tools)
+- [Godot MCP Pro](https://godot-mcp.abyo.net/) — AI-powered Godot development (203 tools)
 - [Tiled MCP Pro](https://tiled-mcp-pro.abyo.net/) — AI-powered tile map editing (122 tools)
 
 ## License

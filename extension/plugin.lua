@@ -53,7 +53,7 @@ local RECONNECT_INTERVAL_MS = 3000
 -- If no message (incl. server pings) arrives within this window, treat the
 -- connection as dead and force a reconnect even if no CLOSE/ERROR event fired.
 local STALE_SECONDS = 20
-local VERSION = "1.3.0"
+local VERSION = "1.3.3"
 
 -- State
 local ws = nil
@@ -63,6 +63,8 @@ local reconnect_timer = nil
 local port = DEFAULT_PORT
 local last_activity = 0
 local plugin_ref = nil
+-- Connection diagnostics for get_server_info (defined with the connection code).
+local connection_info = nil
 
 ----------------------------------------------------------------------
 -- Logging
@@ -132,6 +134,93 @@ function color_util.from_hex(hex)
   return Color(r or 0, g or 0, b or 0, a or 255)
 end
 
+-- Strict reading of a colour: #RGB, #RGBA, #RRGGBB or #RRGGBBAA (the # is
+-- optional). nil for everything else, so a typo is reported and not drawn black.
+function color_util.parse(hex)
+  if type(hex) ~= "string" then return nil end
+  local h = hex:gsub("^#", "")
+  if h == "" or h:find("%X") then return nil end
+  if #h == 3 or #h == 4 then h = h:gsub(".", "%0%0") end
+  if #h ~= 6 and #h ~= 8 then return nil end
+  local n = {}
+  for i = 1, #h, 2 do n[#n + 1] = tonumber(h:sub(i, i + 1), 16) end
+  return Color { r = n[1], g = n[2], b = n[3], a = n[4] or 255 }
+end
+
+-- The index an indexed sprite never shows (its "transparent colour"); nil when
+-- there is none: other colour modes, and the Background layer, which has no
+-- transparent pixels.
+function color_util.clear_index(sprite, layer)
+  if sprite.colorMode ~= ColorMode.INDEXED or (layer and layer.isBackground) then return nil end
+  return sprite.transparentColor
+end
+
+-- What a stored pixel looks like on the canvas.
+-- The palette that counts on a frame. Most sprites have only one; without a
+-- frame it is the one the current command works on (base.frame sets it).
+function color_util.palette(sprite, frame_number)
+  local found = sprite.palettes[1]
+  frame_number = frame_number or color_util.frame
+  if frame_number and #sprite.palettes > 1 then
+    for i = 1, #sprite.palettes do -- (ipairs runs past the end here)
+      local p = sprite.palettes[i]
+      if p.frameNumber <= frame_number then found = p end
+    end
+  end
+  return found
+end
+
+-- What a palette entry looks like on the background of an indexed sprite:
+-- Aseprite draws it over the color of the transparent entry.
+function color_util.on_background(palette, c, clear)
+  local under = clear < #palette and palette:getColor(clear) or Color { r = 0, g = 0, b = 0 }
+  local function part(a, b) return (a * c.alpha + b * (255 - c.alpha) + 127) // 255 end
+  return Color { r = part(c.red, under.red), g = part(c.green, under.green), b = part(c.blue, under.blue), a = 255 }
+end
+
+function color_util.of_pixel(sprite, value, layer, frame_number)
+  if value == color_util.clear_index(sprite, layer) then return Color { r = 0, g = 0, b = 0, a = 0 } end
+  local c = color_util.pixel_to_color(value, sprite.colorMode, sprite.colorMode == ColorMode.INDEXED and color_util.palette(sprite, frame_number) or nil)
+  if layer and layer.isBackground then
+    if sprite.colorMode == ColorMode.INDEXED then return color_util.on_background(color_util.palette(sprite, frame_number), c, sprite.transparentColor) end
+    c = Color { r = c.red, g = c.green, b = c.blue, a = 255 }
+  end
+  return c
+end
+
+-- The pixel value that looks most like a colour. In an indexed sprite the
+-- transparent index is never used for a visible colour, and a transparent
+-- colour always becomes that index.
+function color_util.to_pixel(sprite, color, layer, frame_number)
+  if sprite.colorMode ~= ColorMode.INDEXED then
+    return color_util.color_to_pixel(color, sprite.colorMode)
+  end
+  local clear = color_util.clear_index(sprite, layer)
+  if color.alpha == 0 and clear then return clear end
+  local pal = color_util.palette(sprite, frame_number)
+  local best, best_dist = clear or 0, math.huge
+  for i = 0, #pal - 1 do
+    if i ~= clear then
+      local pc = pal:getColor(i)
+      if layer and layer.isBackground then pc = color_util.on_background(pal, pc, sprite.transparentColor) end
+      local dr, dg, db, da = pc.red - color.red, pc.green - color.green, pc.blue - color.blue, pc.alpha - color.alpha
+      local dist = dr * dr + dg * dg + db * db + da * da
+      if dist < best_dist then best, best_dist = i, dist end
+    end
+  end
+  return best
+end
+
+-- The colour a drawing tool really leaves when it differs from the one asked
+-- for (palette or grayscale sprites); nil when it is the same.
+function color_util.drawn_as(sprite, color, layer, frame_number)
+  local got = color_util.of_pixel(sprite, color_util.to_pixel(sprite, color, layer, frame_number), layer, frame_number)
+  if got.alpha == 0 and color.alpha == 0 then return nil end
+  local a, b = color_util.to_hex(got, true), color_util.to_hex(color, true)
+  if a ~= b then return a end
+  return nil
+end
+
 function color_util.to_hex(color, include_alpha)
   if include_alpha and color.alpha < 255 then
     return string.format("#%02X%02X%02X%02X",
@@ -172,7 +261,8 @@ function color_util.color_to_pixel(color, color_mode, palette)
   if color_mode == ColorMode.RGB then
     return app.pixelColor.rgba(color.red, color.green, color.blue, color.alpha)
   elseif color_mode == ColorMode.GRAYSCALE then
-    local v = math.floor(0.299 * color.red + 0.587 * color.green + 0.114 * color.blue)
+    -- The small part more: grey 128 adds up to 127.99999999999999.
+    local v = math.floor(0.299 * color.red + 0.587 * color.green + 0.114 * color.blue + 1e-6)
     return app.pixelColor.graya(v, color.alpha)
   elseif color_mode == ColorMode.INDEXED then
     if palette then
@@ -342,6 +432,591 @@ function base.optional_bool(params, key, default_val)
   return default_val
 end
 
+-- A value for an error message.
+function base.show(v)
+  if type(v) == "number" then return (string.format("%.10g", v)) end
+  if type(v) == "string" then return "'" .. v .. "'" end
+  return tostring(v)
+end
+
+-- The value as an integer, or nil. (Aseprite's Lua turns 8.5 into 8 in
+-- math.tointeger, so that alone does not tell.)
+function base.whole(v)
+  if type(v) ~= "number" or v ~= v or v < -2147483648 or v > 4294967295 or v % 1 ~= 0 then return nil end
+  return math.tointeger(v)
+end
+
+-- A whole number from params[key]. opts: min, max, default (used when the
+-- parameter is missing), optional (missing is fine and gives nil), hint.
+-- Returns value, err.
+function base.int(params, key, opts)
+  opts = opts or {}
+  local v = params[key]
+  if v == nil then
+    if opts.default ~= nil or opts.optional then return opts.default, nil end
+    return nil, base.error_invalid_params("Missing required number parameter: " .. key)
+  end
+  local n = base.whole(v)
+  if not n or (opts.min and n < opts.min) or (opts.max and n > opts.max) then
+    local range = ""
+    if opts.min and opts.max then range = string.format(" from %d to %d", opts.min, opts.max)
+    elseif opts.min then range = string.format(" of at least %d", opts.min)
+    elseif opts.max then range = string.format(" of at most %d", opts.max) end
+    return nil, base.error_invalid_params(string.format("%s must be a whole number%s, got %s%s",
+      key, range, base.show(v), opts.hint and (". " .. opts.hint) or ""))
+  end
+  return n, nil
+end
+
+-- A canvas position. Fractions are rounded to the pixel they fall on; the tools
+-- answer with the position they really used.
+function base.coord(params, key, default)
+  local v = params[key]
+  if v == nil then
+    if default ~= nil then return default, nil end
+    return nil, base.error_invalid_params("Missing required number parameter: " .. key)
+  end
+  if type(v) ~= "number" or v ~= v or v < -65535 or v > 65535 then
+    return nil, base.error_invalid_params(key .. " must be a number from -65535 to 65535, got " .. base.show(v))
+  end
+  return math.floor(v + 0.5), nil
+end
+
+-- Several parameters at once: { {"x", coord = true}, {"width", {min = 1}} }.
+-- Returns a table by key, or nil and the error.
+function base.ints(params, list)
+  local out = {}
+  for _, e in ipairs(list) do
+    local v, err
+    if e.coord then
+      v, err = base.coord(params, e[1], e.default)
+      if not err and e.cel and (v < base.CEL_RANGE.min or v > base.CEL_RANGE.max) then
+        err = base.error_invalid_params(string.format("%s must be from %d to %d (the positions an .aseprite file can hold), got %s",
+          e[1], base.CEL_RANGE.min, base.CEL_RANGE.max, base.show(params[e[1]])))
+      end
+    else v, err = base.int(params, e[1], e[2]) end
+    if err then return nil, err end
+    out[e[1]] = v
+  end
+  return out, nil
+end
+
+-- A colour parameter. optional: missing gives nil without an error.
+function base.color(params, key, optional)
+  local v = params[key]
+  if v == nil and optional then return nil, nil end
+  if v == nil or v == "" then
+    return nil, base.error_invalid_params("Missing required string parameter: " .. key)
+  end
+  local c = color_util.parse(v)
+  if not c then
+    return nil, base.error_invalid_params(string.format("%s: %s is not a color. Use #RRGGBB or #RRGGBBAA", key, base.show(v)))
+  end
+  return c, nil
+end
+
+-- A frame number parameter; missing gives the active frame.
+function base.frame(sprite, params, key)
+  key = key or "frame"
+  local v = params[key]
+  if v == nil then
+    local f = app.frame
+    local n = f and f.frameNumber or 1
+    if n < 1 or n > #sprite.frames then n = 1 end
+    color_util.frame = n
+    return sprite.frames[n], nil
+  end
+  local n = base.whole(v)
+  if not n then
+    return nil, base.error_invalid_params(string.format("%s must be a whole frame number from 1 to %d, got %s", key, #sprite.frames, base.show(v)))
+  end
+  if n < 1 or n > #sprite.frames then
+    return nil, base.error_invalid_params(string.format("%s %d out of range (1-%d)",
+      key == "frame" and "Frame" or key, n, #sprite.frames))
+  end
+  color_util.frame = n
+  return sprite.frames[n], nil
+end
+
+-- Largest canvas the tools will make: no more than 1 GB for one picture.
+function base.check_canvas(width, height)
+  if width * height > 16384 * 16384 then
+    return base.error_invalid_params(string.format("A canvas of %dx%d pixels is too large", width, height))
+  end
+  return nil
+end
+
+-- Every layer of the sprite, also inside groups. With visible_only, layers that
+-- are hidden (themselves or through a group) are left out.
+function base.all_layers(sprite, visible_only)
+  local out = {}
+  local function walk(list)
+    for _, l in ipairs(list) do
+      if not visible_only or l.isVisible then
+        out[#out + 1] = l
+        if l.isGroup then walk(l.layers) end
+      end
+    end
+  end
+  walk(sprite.layers)
+  return out
+end
+
+function base.count_layers_named(sprite, name)
+  local n = 0
+  for _, l in ipairs(base.all_layers(sprite)) do if l.name == name then n = n + 1 end end
+  return n
+end
+
+-- Additive remark for answers when a name stands for more than one layer.
+function base.same_name_note(sprite, name)
+  local n = base.count_layers_named(sprite, name)
+  if n > 1 then
+    return string.format("%d layers are named '%s'; tools that take a layer name use the lowest one", n, name)
+  end
+  return nil
+end
+
+-- For tools that remove a layer: the name must stand for exactly one.
+function base.one_layer(sprite, name)
+  local layer = base.find_layer(sprite, name)
+  if not layer then return nil, base.error_layer_not_found(name) end
+  local n = base.count_layers_named(sprite, name)
+  if n > 1 then
+    return nil, base.error_invalid_params(string.format(
+      "%d layers are named '%s'. Give the lowest one another name with rename_layer first, so that it is clear which one is meant", n, name))
+  end
+  return layer, nil
+end
+
+-- A frame's duration in whole milliseconds.
+function base.ms(frame)
+  return math.floor(frame.duration * 1000 + 0.5)
+end
+
+-- A duration Aseprite can store: 1 to 65535 ms (rounded to whole milliseconds).
+function base.duration(params, key)
+  local v, err = base.require_number(params, key)
+  if err then return nil, err end
+  local ms = (v == v and v > 0 and v < 100000) and math.floor(v + 0.5) or 0
+  if ms < 1 or ms > 65535 then
+    return nil, base.error_invalid_params(string.format("%s must be from 1 to 65535 milliseconds, got %s", key, base.show(v)))
+  end
+  return ms, nil
+end
+
+-- from_frame and to_frame (both must be there). Returns from, to, err.
+function base.frame_range(sprite, params, min_count)
+  local n, err = base.ints(params, { { "from_frame", { min = 1, max = #sprite.frames } }, { "to_frame", { min = 1, max = #sprite.frames } } })
+  if err then return nil, nil, err end
+  if n.to_frame - n.from_frame + 1 < (min_count or 1) then
+    return nil, nil, base.error_invalid_params(string.format("from_frame %d to to_frame %d: need %s", n.from_frame, n.to_frame,
+      (min_count or 1) > 1 and "at least " .. min_count .. " frames, the first one first" or "the first frame first"))
+  end
+  return n.from_frame, n.to_frame, nil
+end
+
+-- The layer and frame a cel tool works on. Returns layer, frame number, cel
+-- (nil when the layer is empty there), err.
+function base.cel_target(sprite, params)
+  local name, err = base.require_string(params, "layer")
+  if err then return nil, nil, nil, err end
+  if params.frame == nil then return nil, nil, nil, base.error_invalid_params("Missing required number parameter: frame") end
+  local layer = base.find_layer(sprite, name)
+  if not layer then return nil, nil, nil, base.error_layer_not_found(name) end
+  if layer.isGroup then
+    return nil, nil, nil, base.error_invalid_params("'" .. name .. "' is a group, which has no cels of its own. Name a layer inside it")
+  end
+  local frame, err2 = base.frame(sprite, params)
+  if err2 then return nil, nil, nil, err2 end
+  return layer, frame.frameNumber, layer:cel(frame.frameNumber), nil
+end
+
+-- The first tag or slice with a name, and how many there are.
+function base.find_named(list, name)
+  local first, n = nil, 0
+  for _, it in ipairs(list) do
+    if it.name == name then first = first or it; n = n + 1 end
+  end
+  return first, n
+end
+
+function base.named_note(list, kind, name)
+  local _, n = base.find_named(list, name)
+  if n > 1 then return string.format("There are already other %ss: %d %ss are named '%s' now, and tools that take the name use the first one", kind, n, kind, name) end
+  return nil
+end
+
+----------------------------------------------------------------------
+-- Pictures of cels. Image:putPixel() on a cel's own image leaves no undo step
+-- (the next "undo" would take back something else), so every change is made in
+-- a new image that then replaces the old one.
+----------------------------------------------------------------------
+
+-- The layer a pixel tool works on: an ordinary layer. Returns layer, frame, err.
+function base.pixel_target(sprite, params)
+  local layer, err = base.get_target_layer(sprite, params)
+  if err then return nil, nil, err end
+  err = base.check_pixel_layer(layer)
+  if err then return nil, nil, err end
+  local frame, err2 = base.frame(sprite, params)
+  if err2 then return nil, nil, err2 end
+  return layer, frame, nil
+end
+
+function base.check_pixel_layer(layer)
+  if not layer then return base.error_invalid_params("No layer is active. Name one with 'layer'") end
+  if layer.isGroup then
+    return base.error_invalid_params("'" .. layer.name .. "' is a group, which has no pixels of its own. Name a layer inside it")
+  end
+  if layer.isTilemap then
+    return base.error_invalid_params("'" .. layer.name .. "' is a tilemap layer, which holds tile numbers and no pixels. Use set_tile or fill_tiles")
+  end
+  return nil
+end
+
+function base.new_image(sprite, width, height)
+  local img = Image(ImageSpec { width = width, height = height, colorMode = sprite.colorMode, transparentColor = sprite.transparentColor })
+  img:clear()
+  return img
+end
+
+-- What is drawn on a layer in one frame, as an image and its position. Tilemap
+-- cels are put together from their tiles. nil when there is no cel.
+function base.cel_pixels(sprite, layer, cel, clip)
+  if not cel then return nil, nil end
+  if not layer.isTilemap then return cel.image, cel.position end
+  local map, set = cel.image, layer.tileset
+  local tw, th = set.grid.tileSize.width, set.grid.tileSize.height
+  local col1, row1, col2, row2 = 0, 0, map.width - 1, map.height - 1
+  if clip then
+    -- Only the cells that touch this part of the canvas.
+    col1 = math.max(col1, (clip.x - cel.position.x) // tw)
+    row1 = math.max(row1, (clip.y - cel.position.y) // th)
+    col2 = math.min(col2, (clip.x + clip.width - 1 - cel.position.x) // tw)
+    row2 = math.min(row2, (clip.y + clip.height - 1 - cel.position.y) // th)
+    if col2 < col1 or row2 < row1 then return nil, nil end
+  end
+  local cols, rows = col2 - col1 + 1, row2 - row1 + 1
+  if cols * tw * rows * th > base.MAX_PIXELS and cols * tw * rows * th > 4 * sprite.width * sprite.height then
+    error({ answer = base.error_invalid_params(string.format("The tilemap '%s' has %dx%d cells, a picture of %dx%d pixels, which is too large for this tool",
+      layer.name, map.width, map.height, cols * tw, rows * th)) })
+  end
+  local img = base.new_image(sprite, cols * tw, rows * th)
+  local pc = app.pixelColor
+  for row = row1, row2 do
+    for col = col1, col2 do
+      local v = map:getPixel(col, row)
+      local index, flags = pc.tileI(v), pc.tileF(v)
+      if index > 0 and index < #set then
+        local tile = set:getTile(index)
+        local fx, fy, fd = flags & 0x80000000 ~= 0, flags & 0x40000000 ~= 0, flags & 0x20000000 ~= 0
+        for y = 0, th - 1 do
+          for x = 0, tw - 1 do
+            local sx, sy = fx and tw - 1 - x or x, fy and th - 1 - y or y
+            if fd then sx, sy = sy, sx end
+            if sx < tw and sy < th then img:putPixel((col - col1) * tw + x, (row - row1) * th + y, tile:getPixel(sx, sy)) end
+          end
+        end
+      end
+    end
+  end
+  return img, Point(cel.position.x + col1 * tw, cel.position.y + row1 * th)
+end
+
+-- A copy of an image as RGB, with the sprite's palette (the transparent index
+-- becomes transparent).
+function base.to_rgb(sprite, img, layer, frame_number)
+  if img.colorMode == ColorMode.RGB then return img end
+  local out = Image(ImageSpec { width = img.width, height = img.height, colorMode = ColorMode.RGB, transparentColor = 0 })
+  local known = {}
+  for y = 0, img.height - 1 do
+    for x = 0, img.width - 1 do
+      local v = img:getPixel(x, y)
+      local p = known[v]
+      if not p then
+        local c = color_util.of_pixel(sprite, v, layer, frame_number)
+        p = app.pixelColor.rgba(c.red, c.green, c.blue, c.alpha)
+        known[v] = p
+      end
+      out:putPixel(x, y, p)
+    end
+  end
+  return out
+end
+
+-- The other way: an RGB image in the sprite's own colour mode.
+function base.from_rgb(sprite, img, layer, frame_number)
+  if sprite.colorMode == ColorMode.RGB then return img end
+  local out = base.new_image(sprite, img.width, img.height)
+  local known, pc = {}, app.pixelColor
+  for y = 0, img.height - 1 do
+    for x = 0, img.width - 1 do
+      local v = img:getPixel(x, y)
+      local p = known[v]
+      if not p then
+        p = color_util.to_pixel(sprite, Color { r = pc.rgbaR(v), g = pc.rgbaG(v), b = pc.rgbaB(v), a = pc.rgbaA(v) }, layer, frame_number)
+        known[v] = p
+      end
+      out:putPixel(x, y, p)
+    end
+  end
+  return out
+end
+
+-- Changes one cel as one undo step. area: canvas rectangle the change needs
+-- (clipped to the canvas; nil = only what the cel covers). fn(image, ox, oy)
+-- draws into the new image, whose corner lies at ox, oy; when it returns false
+-- nothing is changed. Returns the cel.
+function base.edit_cel(sprite, layer, frame_number, area, label, fn)
+  local cel = layer:cel(frame_number)
+  local r = cel and Rectangle(cel.position.x, cel.position.y, cel.image.width, cel.image.height) or nil
+  if area then
+    area = geometry.clamp_rect(area, sprite)
+    if area.width > 0 and area.height > 0 then r = r and r:union(area) or area end
+  end
+  if not r then return cel end
+  -- An .aseprite file cannot hold a position above 32767: start further left.
+  if r.x > 32767 or r.y > 32767 then
+    r = r:union(Rectangle(math.min(r.x, 32767), math.min(r.y, 32767), 1, 1))
+  end
+  if (r.width * r.height > base.MAX_PIXELS and r.width * r.height > 4 * sprite.width * sprite.height) or r.width > 65535 or r.height > 65535 then
+    error({ answer = base.error_invalid_params(string.format(
+      "Nothing was drawn: the cel of '%s' lies far outside the canvas (at %d,%d), and one over it and the drawing would have %dx%d pixels. Move it nearer with set_cel_position",
+      layer.name, cel.position.x, cel.position.y, r.width, r.height)) })
+  end
+  local img = base.new_image(sprite, r.width, r.height)
+  if cel then img:drawImage(cel.image, Point(cel.position.x - r.x, cel.position.y - r.y), 255, BlendMode.SRC) end
+  if fn(img, r.x, r.y) == false then return cel end
+  app.transaction(label, function()
+    if not cel then
+      cel = sprite:newCel(layer, frame_number, img, Point(r.x, r.y))
+    else
+      cel.image = img
+      if cel.position.x ~= r.x or cel.position.y ~= r.y then cel.position = Point(r.x, r.y) end
+    end
+  end)
+  return cel
+end
+
+-- Cels that share their picture with an earlier one (linked cels) come once.
+-- The cels that share this one's picture (itself among them).
+function base.linked_cels(cel)
+  local out, id = {}, cel.image.id
+  for _, c in ipairs(cel.layer.cels) do
+    if c.image.id == id then out[#out + 1] = c end
+  end
+  return out
+end
+
+function base.unique_cels(layer)
+  local out, seen = {}, {}
+  for _, cel in ipairs(layer.cels) do
+    local id = cel.image.id
+    if not seen[id] then seen[id] = true; out[#out + 1] = cel end
+  end
+  return out
+end
+
+-- Draws with one of Aseprite's own tools and looks whether anything changed.
+-- area: the canvas rectangle the drawing covers. Returns the answer's extra
+-- fields, or nil and the error.
+function base.use_tool(sprite, layer, frame, label, area, color, opts)
+  if area.x >= sprite.width or area.y >= sprite.height or area.x + area.width <= 0 or area.y + area.height <= 0 then
+    return nil, base.error_invalid_params(string.format("Nothing was drawn: this is completely outside the canvas (%dx%d)", sprite.width, sprite.height))
+  end
+  if layer.isGroup then return nil, base.check_pixel_layer(layer) end
+  local n = frame.frameNumber
+  local before = layer:cel(n)
+  local canvas = Rectangle(0, 0, sprite.width, sprite.height)
+  local old, old_pos = base.cel_pixels(sprite, layer, before, canvas)
+  if old then old = old:clone() end
+  opts.layer, opts.frame, opts.opacity = layer, frame, 255
+  opts.color = base.tool_color(sprite, color, layer)
+  -- The ink the user last chose (lock alpha, shading, ...) must not decide
+  -- here. A transparent colour erases.
+  opts.ink = color.alpha == 0 and Ink.COPY_COLOR or Ink.SIMPLE
+  local ok, msg = pcall(app.transaction, label, function() app.useTool(opts) end)
+  if not ok then
+    local why = ""
+    if not layer.isEditable then why = " (the layer is locked)" elseif not layer.isVisible then why = " (the layer is hidden)" end
+    return nil, base.error(-32603, "Nothing was drawn on '" .. layer.name .. "'" .. why .. ": " .. tostring(msg))
+  end
+  local new, new_pos = base.cel_pixels(sprite, layer, layer:cel(n), canvas)
+  local changed
+  if old and new then changed = old_pos ~= new_pos or not old:isEqual(new)
+  elseif new then changed = not new:isEmpty()
+  else changed = old ~= nil end
+  local extra = { drawn_color = color_util.drawn_as(sprite, color, layer) }
+  if not changed then
+    extra.changed = false
+    if not layer.isEditable then
+      return nil, base.error_invalid_params("Nothing was drawn: the layer '" .. layer.name .. "' is locked")
+    elseif not layer.isVisible then
+      return nil, base.error_invalid_params("Nothing was drawn: the layer '" .. layer.name .. "' is hidden")
+    elseif not sprite.selection.isEmpty then
+      extra.note = "No pixel changed. A selection is active and Aseprite only draws inside it; use deselect to draw everywhere"
+    else
+      extra.note = "No pixel changed: they already had this color, or the drawing does not reach the canvas"
+    end
+  end
+  return extra, nil
+end
+
+function base.tool_color(sprite, color, layer)
+  if sprite.colorMode == ColorMode.INDEXED then return Color { index = color_util.to_pixel(sprite, color, layer) } end
+  return color
+end
+
+-- Puts the fields of extra into an answer.
+function base.merge(answer, extra)
+  for k, v in pairs(extra or {}) do answer[k] = v end
+  return answer
+end
+
+-- Replaces the sprite's palette (one undo step). colors: list of Color.
+function base.set_palette(sprite, colors, label)
+  local pal = Palette(#colors)
+  for i, c in ipairs(colors) do pal:setColor(i - 1, c) end
+  app.transaction(label or "Set Palette", function() sprite:setPalette(pal) end)
+end
+
+-- Indexed sprites: gives every pixel (cels and tiles) the index map[old].
+-- To be called inside a transaction, together with the new palette.
+function base.remap_indices(sprite, map, map_background)
+  local function turned(img, map)
+    local out, same = img:clone(), true
+    for y = 0, img.height - 1 do
+      for x = 0, img.width - 1 do
+        local v = img:getPixel(x, y)
+        local n = map[v]
+        if n and n ~= v then out:putPixel(x, y, n); same = false end
+      end
+    end
+    return not same and out or nil
+  end
+  for _, layer in ipairs(base.all_layers(sprite)) do
+    if not layer.isGroup and not layer.isTilemap then
+      for _, cel in ipairs(base.unique_cels(layer)) do
+        local img = turned(cel.image, layer.isBackground and map_background or map)
+        if img then cel.image = img end
+      end
+    end
+  end
+  for _, tileset in ipairs(sprite.tilesets) do
+    for i = 1, #tileset - 1 do
+      local img = turned(tileset:getTile(i), map)
+      if img then tileset:tile(i).image = img end
+    end
+  end
+end
+
+-- list: { hex, count } in the order the colours were found -> most used first.
+function base.by_use(list)
+  for i, e in ipairs(list) do e.order = i end
+  table.sort(list, function(a, b)
+    if a.count ~= b.count then return a.count > b.count end
+    return a.order < b.order
+  end)
+  return list
+end
+
+function base.layer_names(sprite)
+  local names = {}
+  for i, l in ipairs(sprite.layers) do names[i] = l.name end
+  return names
+end
+
+-- For tools that change the palette of an indexed sprite without converting it.
+function base.index_note(sprite)
+  if sprite.colorMode ~= ColorMode.INDEXED then return nil end
+  return "This sprite is indexed: its pixels keep their palette index, so the picture may show other colors now"
+end
+
+-- A picture file (first frame) as RGB. Returns image, err.
+function base.load_rgb(path)
+  if not app.fs.isFile(path) then return nil, base.error(-32001, "File not found: " .. path) end
+  local img
+  local ok = pcall(function() img = Image { fromFile = path } end)
+  if ok and img and img.colorMode ~= ColorMode.RGB then
+    -- The colours of an indexed file are in its palette, which Image does not
+    -- keep: read it as a sprite.
+    local active = app.sprite
+    ok = pcall(function()
+      local s = Sprite { fromFile = path, oneFrame = true }
+      img = base.render(s, 1)
+      s:close()
+    end)
+    if active then app.sprite = active end
+  end
+  if not ok or not img then return nil, base.error(-32603, "Aseprite cannot read this picture: " .. path) end
+  return img, nil
+end
+
+-- The canvas mirrored into a cel: picture turned round, cel moved to the other
+-- side (in_place: the cel stays where it is). Returns false for a tilemap cel
+-- that does not fit the tile grid on the other side.
+function base.flip_cel(sprite, cel, direction, in_place)
+  local layer = cel.layer
+  local across = direction == "horizontal"
+  local w, h = cel.image.width, cel.image.height
+  local img = cel.image:clone()
+  if layer.isTilemap then
+    local tw, th = layer.tileset.grid.tileSize.width, layer.tileset.grid.tileSize.height
+    local pc, bit = app.pixelColor, across and 0x80000000 or 0x40000000
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        local v = cel.image:getPixel(across and w - 1 - x or x, across and y or h - 1 - y)
+        if pc.tileI(v) ~= 0 then v = pc.tile(pc.tileI(v), pc.tileF(v) ~ bit) end
+        img:putPixel(x, y, v)
+      end
+    end
+    w, h = w * tw, h * th
+    local moved = across and sprite.width - 2 * cel.position.x - w or sprite.height - 2 * cel.position.y - h
+    if not in_place and moved % (across and tw or th) ~= 0 then return false end
+  else
+    img:flip(across and FlipType.HORIZONTAL or FlipType.VERTICAL)
+  end
+  local pos = cel.position
+  cel.image = img
+  if not in_place and not layer.isBackground then
+    cel.position = across and Point(sprite.width - pos.x - w, pos.y) or Point(pos.x, sprite.height - pos.y - h)
+  end
+  return true
+end
+
+function base.set_tag_frames(sprite, tag, from, to)
+  -- Each setter keeps from <= to by moving the other end, so start at frame 1.
+  tag.fromFrame = sprite.frames[1]
+  tag.toFrame = sprite.frames[to]
+  tag.fromFrame = sprite.frames[from]
+end
+
+-- The flattened frame as an RGB image, whatever the sprite's colour mode is.
+function base.render(sprite, frame_number)
+  local img = Image(ImageSpec { width = sprite.width, height = sprite.height, colorMode = ColorMode.RGB, transparentColor = 0 })
+  img:clear()
+  img:drawSprite(sprite, frame_number)
+  return img
+end
+
+-- An image as the bytes of a PNG file.
+function base.png_bytes(img)
+  -- Always the same name: newer Aseprite versions ask for access file by file.
+  local tmp = app.fs.joinPath(app.fs.tempPath, "mcp_screenshot.png")
+  local ok = img:saveAs(tmp)
+  local f = ok and io.open(tmp, "rb")
+  local data = f and f:read("*a")
+  if f then f:close() end
+  os.remove(tmp)
+  if not data or #data == 0 then return nil, base.error(-32603, "Could not write the temporary picture " .. tmp) end
+  -- The connection takes 100 MiB in one message, and base64 adds a third.
+  if #data > 72 * 1024 * 1024 then
+    return nil, base.error(-32603, string.format("The picture (%dx%d) is %.0f MB as a PNG, too much to send. Export it to a file instead", img.width, img.height, #data / 1e6))
+  end
+  return data, nil
+end
+
 function base.get_sprite()
   local sprite = app.sprite
   if not sprite then
@@ -392,15 +1067,7 @@ function base.get_target_layer(sprite, params)
 end
 
 function base.get_target_frame(sprite, params)
-  local frame_num = params.frame
-  if frame_num then
-    if frame_num < 1 or frame_num > #sprite.frames then
-      return nil, base.error_invalid_params(
-        string.format("Frame %d out of range (1-%d)", frame_num, #sprite.frames))
-    end
-    return sprite.frames[frame_num], nil
-  end
-  return app.frame, nil
+  return base.frame(sprite, params, "frame")
 end
 
 function base.transaction(name, fn)
@@ -445,23 +1112,480 @@ function base.to_int(v, default_val)
   return math.floor(n + 0.5)
 end
 
+----------------------------------------------------------------------
+-- Saving files: Sprite:saveAs()/saveCopyAs() give no sign of a failure (and
+-- saveAs() renames the sprite and takes away its unsaved mark all the same),
+-- so every tool asks first whether the file can be written and looks
+-- afterwards whether it is there.
+----------------------------------------------------------------------
+base.CEL_RANGE = { min = -32768, max = 32767 } -- the cel positions an .aseprite file can hold
+base.MAX_PIXELS = 8192 * 8192
+base.MAX_MESSAGE = 100 * 1024 * 1024 -- what the server takes in one message -- the largest picture a tool builds in memory on its own account
+
+base.SAVE_TYPES = {
+  ase = "animation", aseprite = "animation", gif = "animation", webp = "animation", fli = "animation", flc = "animation",
+  png = "still", jpg = "still", jpeg = "still", bmp = "still", pcx = "still", pcc = "still", tga = "still", qoi = "still",
+  svg = "still", css = "still", ico = "still",
+}
+
+base.SAVES_ALL = { ase = true, aseprite = true, png = true, gif = true } -- every sprite can be saved as these
+
+-- Aseprite asks the user for access to files, and takes the function that calls
+-- io.open, app.open ... for the script that wants it. So they must never be
+-- handed to pcall themselves (pcall(io.open, path)), only inside a function.
+--
+-- nil when the folder of this path is there or could be created, else an error.
+function base.check_folder(path)
+  local dir = app.fs.filePath(path)
+  if dir and dir ~= "" and not app.fs.isDirectory(dir) then
+    pcall(function() app.fs.makeAllDirectories(dir) end)
+    if not app.fs.isDirectory(dir) then
+      return base.error(-32603, "Nothing was saved: the folder cannot be created: " .. dir, { path = path })
+    end
+  end
+  return nil
+end
+
+-- For the ways of saving that give no sign of a failure: nil when a file can be
+-- written at this path, else an error. Only a file that is there already needs
+-- the test; whether a new one was written can be seen afterwards.
+function base.check_writable(path)
+  local err = base.check_folder(path)
+  if err then return err end
+  if app.fs.isDirectory(path) then
+    return base.error(-32603, "Nothing was saved: " .. path .. " is a folder", { path = path })
+  end
+  if not app.fs.isFile(path) then return nil end
+  local f
+  local allowed = pcall(function() f = io.open(path, "ab") end)
+  -- Not allowed to look: then the save itself has to show it.
+  if not allowed then return nil end
+  if not f then
+    return base.error(-32603, "Nothing was saved: cannot write to " .. path .. " (read-only, in use or not a valid name)", { path = path })
+  end
+  f:close()
+  return nil
+end
+
+-- The same without asking the user a second question. check_writable() needs the
+-- access to read, saving the access to write, and Aseprite asks for each. The
+-- size of a file can be seen without: when it is another one after saving, the
+-- file was written, and only when it is the same there is something to look up.
+-- A sprite that lost its unsaved mark was written too. For one file at a time:
+-- with several, some could be written before the one that cannot be.
+-- Returns check_after, err.
+function base.watch_file(path, sprite)
+  local err = base.check_folder(path)
+  if err then return nil, err end
+  if app.fs.isDirectory(path) then return nil, base.check_writable(path) end
+  local before = app.fs.isFile(path) and app.fs.fileSize(path)
+  local function unsaved()
+    local known, modified = pcall(function() return sprite.isModified end)
+    if known then return modified end
+    return nil
+  end
+  local was_unsaved = unsaved()
+  return function()
+    if not before or not app.fs.isFile(path) or app.fs.fileSize(path) ~= before then return nil end
+    if was_unsaved == true and unsaved() == false then return nil end
+    return base.check_writable(path)
+  end, nil
+end
+
+-- Color modes a type cannot hold. Aseprite does not convert the picture then: it
+-- opens an error window that cannot be switched off and waits for the user.
+base.CANNOT_HOLD = {
+  jpg = { indexed = true }, jpeg = { indexed = true },
+  webp = { indexed = true, grayscale = true }, qoi = { indexed = true, grayscale = true },
+  fli = { rgba = true, grayscale = true }, flc = { rgba = true, grayscale = true },
+}
+
+-- nil when Aseprite can save pictures (of this color mode) under this name, else
+-- an error.
+function base.check_picture_type(path, color_mode)
+  local ext = (app.fs.fileExtension(path) or ""):lower()
+  if base.SAVE_TYPES[ext] then
+    local name = color_mode and enum_util.color_mode_name(color_mode)
+    if name and base.CANNOT_HOLD[ext] and base.CANNOT_HOLD[ext][name] then
+      return base.error_invalid_params(string.format("Nothing was saved: a .%s file cannot hold a picture in %s color mode. Use .png, .gif or .aseprite, or change the color mode first: %s", ext, name, path))
+    end
+    return nil
+  end
+  return base.error_invalid_params(string.format("Nothing was saved: %s. Use .aseprite, .png, .gif, .webp, .jpg, .bmp or another type Aseprite can write: %s",
+    ext == "" and "the file name has no type" or "Aseprite cannot write '." .. ext .. "' files", path))
+end
+
+function base.check_saved(path)
+  if app.fs.isFile(path) and app.fs.fileSize(path) > 0 then return nil end
+  return base.error(-32603, "Aseprite did not write " .. path, { path = path })
+end
+
+-- The files Aseprite makes for a sprite: one, or for still formats and several
+-- frames a numbered sequence (walk.png -> walk1.png, walk2.png; walk01.png ->
+-- walk01.png, walk02.png; {frame} and {frame001} are replaced).
+function base.files_of_save(sprite, path)
+  local ext = app.fs.fileExtension(path)
+  if #sprite.frames < 2 or ext:lower() == "ico" or base.SAVE_TYPES[ext:lower()] ~= "still" then return { path } end
+  local files = {}
+  local s, e, digits = path:find("{frame(%d*)}")
+  local head, tail, width, first
+  if s then
+    head, tail, width, first = path:sub(1, s - 1), path:sub(e + 1), math.max(1, #digits), tonumber(digits) or 0
+  else
+    local stem = path:sub(1, #path - #ext - 1)
+    digits = stem:match("(%d+)$") or ""
+    head, tail, width, first = stem:sub(1, #stem - #digits), "." .. ext, math.max(1, #digits), tonumber(digits) or 1
+  end
+  for i = 0, #sprite.frames - 1 do
+    files[#files + 1] = head .. string.format("%0" .. width .. "d", first + i) .. tail
+  end
+  return files
+end
+
+-- Saves a sprite. how: "copy" (keeps the sprite's own name) or "as".
+-- Returns the list of files, or nil and the error.
+function base.save_sprite_file(sprite, path, how)
+  local ext = (app.fs.fileExtension(path) or ""):lower()
+  -- Since API 40 other extensions can add file formats, and nothing tells which.
+  local unknown = base.SAVE_TYPES[ext] == nil and ext ~= "" and (app.apiVersion or 0) >= 40
+  local err = not unknown and base.check_picture_type(path, sprite.colorMode)
+  if err then return nil, err end
+  local files = base.files_of_save(sprite, path)
+  if #files > 1 then
+    -- Aseprite adds the numbers, so the caller did not name these files.
+    -- Only with {frame} or the name this sprite has already are its own files
+    -- what the caller means.
+    local own = path:find("{frame%d*}") or base.fold(app.fs.normalizePath(path)) == base.fold(app.fs.normalizePath(sprite.filename))
+    err = base.check_sources(files, own and sprite or nil)
+    if err then return nil, err end
+  end
+  local all_there, check_after = true, nil
+  for _, f in ipairs(files) do
+    if #files == 1 then check_after, err = base.watch_file(f, sprite) else err = base.check_writable(f) end
+    if err then return nil, err end
+    if not app.fs.isFile(f) then all_there = false end
+  end
+  local full = app.fs.normalizePath(path)
+  local whole = full:match("^%a:[/\\]") or full:match("^[/\\][/\\]") or full:match("^/")
+  local function write(target, targets, as)
+    local ok, msg = pcall(base.without_format_alert, function()
+      if as and whole then
+        app.sprite = sprite
+        app.command.SaveFileAs { ui = false, filename = full }
+      elseif as then
+        -- Only saveAs() makes the whole path of a relative one.
+        sprite:saveAs(target)
+      else
+        sprite:saveCopyAs(target)
+      end
+    end)
+    if not ok then return base.error(-32603, "Save failed: " .. tostring(msg)) end
+    for _, f in ipairs(targets) do
+      local e = base.check_saved(f)
+      if e then return unknown and base.check_picture_type(path) or base.error(-32603, "Aseprite did not write " .. path, { path = path }) end
+    end
+    return nil
+  end
+  if all_there and not base.SAVES_ALL[ext] then
+    -- A file that is there already does not show whether Aseprite could write
+    -- this picture (it may not know the type, or the type not these colors).
+    -- A new one does.
+    local probe, probes
+    for n = 1, 1000 do
+      probe = app.fs.joinPath(app.fs.tempPath, string.format("mcp_save_test_%d_%d_x.%s", os.time(), n, ext))
+      probes = base.files_of_save(sprite, probe)
+      local free = true
+      for _, f in ipairs(probes) do free = free and not app.fs.isFile(f) end
+      if free then break end
+      probes = {}
+    end
+    if #probes > 0 then
+      err = write(probe, probes, false)
+      for _, f in ipairs(probes) do if app.fs.isFile(f) then os.remove(f) end end
+      if err then return nil, err end
+    end
+  end
+  -- saveAs() gives the sprite the new name and takes away its unsaved mark even
+  -- when it could not write. So the file is always written as a copy first,
+  -- which leaves the sprite alone. That also asks the user for access to the
+  -- file. The command after it does not ask for the same file a second time, and
+  -- gives the new name and takes the mark away only when it could write.
+  local function check() return check_after and check_after() end
+  err = write(path, files, false)
+  if how == "as" and whole then
+    err = err or write(path, files, true) or check()
+    -- Another extension can stop a command.
+    if not err and not base.same_path(sprite.filename, full) then
+      err = base.error(-32603, "The picture was saved as " .. table.concat(files, ", ") .. ", but the sprite kept its name: Aseprite did not carry out Save As")
+    end
+  else
+    err = err or check()
+    if not err and how == "as" then err = write(path, files, true) end
+  end
+  if err then return nil, err end
+  return files, nil
+end
+
+-- The upper case of every letter as Windows compares file names (the table of
+-- RtlUpcaseUnicodeChar): first, last, step, what to add. string.upper only
+-- knows A to Z, and with some languages of Windows it breaks other letters.
+base.UPPER = [[
+E0,F6,1,-32 F8,FE,1,-32 FF,FF,1,121 101,12F,2,-1 133,137,2,-1 13A,148,2,-1 14B,177,2,-1 17A,17E,2,-1 180,180,1,195
+183,185,2,-1 188,188,1,-1 18C,18C,1,-1 192,192,1,-1 195,195,1,97 199,199,1,-1 19A,19A,1,163 19E,19E,1,130 1A1,1A5,2,-1
+1A8,1A8,1,-1 1AD,1AD,1,-1 1B0,1B0,1,-1 1B4,1B6,2,-1 1B9,1B9,1,-1 1BD,1BD,1,-1 1BF,1BF,1,56 1C6,1C6,1,-2 1C9,1C9,1,-2
+1CC,1CC,1,-2 1CE,1DC,2,-1 1DD,1DD,1,-79 1DF,1EF,2,-1 1F3,1F3,1,-2 1F5,1F5,1,-1 1F9,21F,2,-1 223,233,2,-1 23C,23C,1,-1
+242,242,1,-1 247,24F,2,-1 250,250,1,10783 251,251,1,10780 253,253,1,-210 254,254,1,-206 256,257,1,-205 259,259,1,-202
+25B,25B,1,-203 260,260,1,-205 263,263,1,-207 268,268,1,-209 269,269,1,-211 26B,26B,1,10743 26F,26F,1,-211
+271,271,1,10749 272,272,1,-213 275,275,1,-214 27D,27D,1,10727 280,280,1,-218 283,283,1,-218 288,288,1,-218
+289,289,1,-69 28A,28B,1,-217 28C,28C,1,-71 292,292,1,-219 371,373,2,-1 377,377,1,-1 37B,37D,1,130 3AC,3AC,1,-38
+3AD,3AF,1,-37 3B1,3C1,1,-32 3C3,3CB,1,-32 3CC,3CC,1,-64 3CD,3CE,1,-63 3D7,3D7,1,-8 3D9,3EF,2,-1 3F2,3F2,1,7
+3F8,3F8,1,-1 3FB,3FB,1,-1 430,44F,1,-32 450,45F,1,-80 461,481,2,-1 48B,4BF,2,-1 4C2,4CE,2,-1 4CF,4CF,1,-15
+4D1,523,2,-1 561,586,1,-48 1D79,1D79,1,35332 1D7D,1D7D,1,3814 1E01,1E95,2,-1 1EA1,1EFF,2,-1 1F00,1F07,1,8
+1F10,1F15,1,8 1F20,1F27,1,8 1F30,1F37,1,8 1F40,1F45,1,8 1F51,1F57,2,8 1F60,1F67,1,8 1F70,1F71,1,74 1F72,1F75,1,86
+1F76,1F77,1,100 1F78,1F79,1,128 1F7A,1F7B,1,112 1F7C,1F7D,1,126 1F80,1F87,1,8 1F90,1F97,1,8 1FA0,1FA7,1,8
+1FB0,1FB1,1,8 1FB3,1FB3,1,9 1FC3,1FC3,1,9 1FD0,1FD1,1,8 1FE0,1FE1,1,8 1FE5,1FE5,1,7 1FF3,1FF3,1,9 214E,214E,1,-28
+2170,217F,1,-16 2184,2184,1,-1 24D0,24E9,1,-26 2C30,2C5E,1,-48 2C61,2C61,1,-1 2C65,2C65,1,-10795 2C66,2C66,1,-10792
+2C68,2C6C,2,-1 2C73,2C73,1,-1 2C76,2C76,1,-1 2C81,2CE3,2,-1 2D00,2D25,1,-7264 A641,A65F,2,-1 A663,A66D,2,-1
+A681,A697,2,-1 A723,A72F,2,-1 A733,A76F,2,-1 A77A,A77C,2,-1 A77F,A787,2,-1 A78C,A78C,1,-1 FF41,FF5A,1,-32
+]]
+
+-- A file name for comparing: most disks take "Étoile" and "étoile" for the same
+-- file.
+function base.fold(name)
+  if not base.upper then
+    base.upper = {}
+    for a, b, step, add in base.UPPER:gmatch("(%x+),(%x+),(%d),(-?%d+)") do
+      for c = tonumber(a, 16), tonumber(b, 16), tonumber(step) do base.upper[utf8.char(c)] = utf8.char(c + tonumber(add)) end
+    end
+  end
+  name = name:gsub("[a-z]", function(ch) return string.char(ch:byte() - 32) end)
+  return (name:gsub("[\194-\244][\128-\191]+", base.upper))
+end
+
+-- For names a tool makes up itself: an error when one of them is the file that
+-- an open sprite was opened from. (A path the caller names is theirs to choose,
+-- for example to export again over a sheet that is open for a look.)
+-- except: a sprite whose own file may be overwritten.
+function base.check_sources(paths, except)
+  -- Upper case is ignored on every system: the disk of a Mac does so too.
+  local function key(p) return base.fold(app.fs.normalizePath(p)) end
+  local sources = {}
+  for _, s in ipairs(app.sprites) do
+    if s.filename ~= "" and not (except and s.id == except.id) then
+      sources[key(s.filename)] = true
+      -- walk001.png, walk002.png ... opened as one animation
+      for _, f in ipairs(base.files_of_save(s, s.filename)) do sources[key(f)] = true end
+    end
+  end
+  for _, path in ipairs(paths) do
+    if sources[key(path)] then
+      return base.error_invalid_params("Nothing was exported: " .. path .. " is the file an open sprite was opened from, and would be overwritten. Choose another name or folder")
+    end
+  end
+  return nil
+end
+
+-- Saves one image. Pictures of indexed sprites need the sprite's palette (an
+-- image that is in no cel has none, and Aseprite then writes all colours black).
+-- Returns nil, or the error.
+function base.save_image(sprite, img, path)
+  local err = base.check_picture_type(path, img.colorMode) or base.check_folder(path)
+  if err then return err end
+  local ok, res = pcall(base.without_format_alert, function()
+    if img.colorMode == ColorMode.INDEXED and sprite then
+      return { img:saveAs { filename = path, palette = sprite.palettes[1] } }
+    end
+    return { img:saveAs(path) }
+  end)
+  if not ok then return base.error(-32603, "Save failed: " .. tostring(res)) end
+  if res[1] == false then return base.error(-32603, "Nothing was saved: cannot write to " .. path .. " (read-only, in use or not a valid name)", { path = path }) end
+  return base.check_saved(path)
+end
+
 -- Write a text file, creating the parent directory first. io.open returns nil
 -- when the directory is missing, so the naive `if f then ... end` pattern
 -- reports success for files that were never created. Returns ok, err.
 function base.write_text_file(path, content)
-  local dir = app.fs.filePath(path)
-  if dir and dir ~= "" and not app.fs.isDirectory(dir) then
-    app.fs.makeAllDirectories(dir)
-  end
+  local err = base.check_folder(path)
+  if err then return false, err end
   local f = io.open(path, "w")
   if not f then
     return false, base.error(-32603,
       "Failed to write file (could not open for writing): " .. tostring(path),
       { path = path })
   end
-  f:write(content)
-  f:close()
+  local ok, msg = f:write(content)
+  -- What the system buffers can still fail here, for example on a full disk.
+  local closed, msg2 = f:close()
+  if ok and not closed then ok, msg = closed, msg2 end
+  if not ok then return false, base.error(-32603, "Failed to write " .. tostring(path) .. ": " .. tostring(msg)) end
   return true, nil
+end
+
+----------------------------------------------------------------------
+-- Shared by all exporters. Exported pictures are always RGBA: an Image of an
+-- indexed sprite saved on its own has no palette and comes out black.
+----------------------------------------------------------------------
+-- A scale factor, checked against the size of the result. Returns scale, err.
+function base.scale(sprite, params)
+  local scale = params.scale
+  if scale == nil then return 1, nil end
+  if type(scale) ~= "number" or not (scale > 0 and scale <= 256) then
+    return nil, base.error_invalid_params("scale must be a number above 0 and at most 256, got " .. base.show(scale))
+  end
+  local w, h = sprite.width * scale, sprite.height * scale
+  if w > 65535 or h > 65535 then
+    return nil, base.error_invalid_params(string.format("scale %s makes a picture of %.0fx%.0f pixels, which is too large", base.show(scale), w, h))
+  end
+  if scale > 1 then
+    local err = base.check_image_size(w // 1, h // 1)
+    if err then return nil, err end
+  end
+  return scale, nil
+end
+
+function base.scaled_size(sprite, scale)
+  return math.max(1, math.floor(sprite.width * scale + 0.5)), math.max(1, math.floor(sprite.height * scale + 0.5))
+end
+
+-- One frame as it is seen (visible layers), scaled with hard pixel edges.
+function base.render_scaled(sprite, frame_number, scale)
+  local img = base.render(sprite, frame_number)
+  local w, h = base.scaled_size(sprite, scale)
+  if w ~= img.width or h ~= img.height then img:resize(w, h) end
+  return img
+end
+
+function base.check_image_size(w, h)
+  if w * h > 16384 * 8192 then
+    return base.error_invalid_params(string.format("The picture would be %.0fx%.0f pixels, which is too large. Use fewer frames, another layout or a smaller scale", w, h))
+  end
+  return nil
+end
+
+-- Renders the frames from..to and lays them out. o: scale, trim, cols, rows,
+-- column_major, padding (between the cells), inner (around each frame).
+-- Returns { image, width, height, cell_width, cell_height, frames = { { x, y, w, h, off_x, off_y } } }, err.
+function base.make_sheet(sprite, from, to, o)
+  local fw, fh = base.scaled_size(sprite, o.scale)
+  local count = to - from + 1
+  local err = base.check_image_size(fw * count, fh)
+  if err then return nil, err end
+  local imgs, rects = {}, {}
+  local cw, ch = fw, fh
+  if o.trim then cw, ch = 1, 1 end
+  for i = 1, count do
+    local img = base.render_scaled(sprite, from + i - 1, o.scale)
+    local r = Rectangle(0, 0, fw, fh)
+    if o.trim then
+      r = img:shrinkBounds()
+      -- An empty frame keeps one transparent pixel.
+      if r.isEmpty then r = Rectangle(0, 0, 1, 1) end
+      img = Image(img, r)
+    end
+    imgs[i], rects[i] = img, r
+    cw, ch = math.max(cw, r.width), math.max(ch, r.height)
+  end
+  local padding, inner = o.padding or 0, o.inner or 0
+  local step_x, step_y = cw + 2 * inner + padding, ch + 2 * inner + padding
+  local sheet = { width = o.cols * step_x - padding, height = o.rows * step_y - padding, cell_width = cw, cell_height = ch, frames = {} }
+  err = base.check_image_size(sheet.width, sheet.height)
+  if err then return nil, err end
+  local out = Image(ImageSpec { width = sheet.width, height = sheet.height, colorMode = ColorMode.RGB, transparentColor = 0 })
+  out:clear()
+  for i = 1, count do
+    local c, r = base.cell_pos(i - 1, o.cols, o.rows, o.column_major)
+    local x, y = c * step_x + inner, r * step_y + inner
+    out:drawImage(imgs[i], Point(x, y), 255, BlendMode.SRC)
+    sheet.frames[i] = { x = x, y = y, w = rects[i].width, h = rects[i].height, off_x = rects[i].x, off_y = rects[i].y }
+  end
+  sheet.image = out
+  return sheet, nil
+end
+
+-- Grid for the sheet layout. Returns cols, rows, column_major.
+--   horizontal: one row        vertical: one column
+--   rows:    row-major grid, `columns` cells per row (default ceil(sqrt(n)))
+--   columns: column-major grid, `rows` cells per column (default ceil(sqrt(n)))
+-- (Same meaning as Aseprite's own "By Rows" / "By Columns" sheet types.)
+function base.grid_layout(sheet_type, count, columns, rows)
+  count = math.max(count, 1)
+  if sheet_type == "vertical" then
+    return 1, count, false
+  elseif sheet_type == "rows" then
+    local c = math.min(columns or math.ceil(math.sqrt(count)), count)
+    return c, math.ceil(count / c), false
+  elseif sheet_type == "columns" then
+    local r = math.min(rows or math.ceil(math.sqrt(count)), count)
+    return math.ceil(count / r), r, true
+  end
+  return count, 1, false
+end
+
+-- 0-based cell index -> col, row
+function base.cell_pos(k, cols, rows, column_major)
+  if column_major then
+    return math.floor(k / rows), k % rows
+  end
+  return k % cols, math.floor(k / cols)
+end
+
+-- Gives every name its own file name: without characters that a file name
+-- cannot have, and not twice the same (Windows does not tell A from a).
+-- No %c and %s here: with the locale of Aseprite they also match single bytes
+-- of letters such as "あ", and what is left is no text any more.
+function base.file_namer(replace_spaces)
+  local used = {}
+  return function(name)
+    local n = tostring(name):gsub(replace_spaces and '[\\/:%*%?"<>|\0-\32\127]' or '[\\/:%*%?"<>|\0-\31\127]', "_"):gsub("[%. ]+$", "")
+    if n == "" then n = "unnamed" end
+    local stem = n:upper():match("^[^%.]*")
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL" or stem:match("^COM%d$") or stem:match("^LPT%d$") then n = "_" .. n end
+    local out, i = n, 1
+    while used[base.fold(out)] do
+      i = i + 1
+      out = n .. "_" .. i
+    end
+    used[base.fold(out)] = true
+    return out
+  end
+end
+
+-- Saving a sprite in a format that lacks layers/tags/etc. (GIF, PNG, ...)
+-- shows Aseprite's "File format doesn't support ... continue anyway?" alert
+-- whenever a UI exists, even for SaveFileCopyAs{ ui=false } and
+-- Sprite:saveCopyAs() (app/file/file.cpp checks the UI context, not the
+-- command's ui flag). Nobody answers it during an MCP call, so the call hangs
+-- until it times out. Profiles where "Don't show this alert again" was once
+-- ticked never see it, which hid the problem; fresh installs on any OS do.
+-- The per-format options dialogs ("GIF Options", JPEG quality, ...) behave the
+-- same way. Run fn with all of them off (Aseprite then answers "Yes" / uses
+-- the stored options) and restore the user's settings afterwards.
+local FORMAT_ALERTS = {
+  { "save_file", "show_file_format_doesnt_support_alert" },
+  { "save_file", "show_export_animation_in_sequence_alert" },
+  { "gif", "show_alert" }, { "jpeg", "show_alert" }, { "webp", "show_alert" },
+  { "svg", "show_alert" }, { "tga", "show_alert" }, { "css", "show_alert" },
+}
+function base.without_format_alert(fn)
+  local saved = {}
+  local prefs = app.preferences
+  for _, a in ipairs(FORMAT_ALERTS) do
+    pcall(function()
+      local sec = prefs[a[1]]
+      local old = sec[a[2]]
+      if old ~= nil then
+        saved[#saved + 1] = { sec, a[2], old }
+        sec[a[2]] = false
+      end
+    end)
+  end
+  local ok, res = pcall(fn)
+  for _, s in ipairs(saved) do
+    pcall(function() s[1][s[2]] = s[3] end)
+  end
+  if not ok then error(res, 0) end
+  return res
 end
 
 ----------------------------------------------------------------------
@@ -470,8 +1594,9 @@ end
 local sprite_cmds = {}
 
 function sprite_cmds.create_sprite(params)
-  local width = base.optional_number(params, "width", 32)
-  local height = base.optional_number(params, "height", 32)
+  local n, err = base.ints(params, { { "width", { min = 1, max = 65535, default = 32 } }, { "height", { min = 1, max = 65535, default = 32 } } })
+  err = err or base.check_canvas(n.width, n.height)
+  if err then return err end
   local color_mode_str = base.optional_string(params, "color_mode", "rgba")
 
   local mode = ColorMode.RGB
@@ -481,7 +1606,7 @@ function sprite_cmds.create_sprite(params)
     mode = ColorMode.GRAY
   end
 
-  local sprite = Sprite(width, height, mode)
+  local sprite = Sprite(n.width, n.height, mode)
   if not sprite then
     return base.error(-32603, "Failed to create sprite")
   end
@@ -506,8 +1631,23 @@ function sprite_cmds.open_sprite(params)
     return base.error(-32001, "File not found: " .. path)
   end
 
-  local sprite = app.open(path)
-  if not sprite then
+  -- With walk1.png, walk2.png ... in the folder, Aseprite asks whether to open
+  -- them as one animation, and nothing goes on until somebody answers. Decide it
+  -- here for this one call, unless the user has told Aseprite what to do.
+  local prefs, before
+  pcall(function()
+    prefs = app.preferences.open_file
+    before = prefs.open_sequence
+  end)
+  local sequence = params.sequence
+  if sequence == nil and before == 0 then sequence = false end -- 0: ask, 1: yes, 2: no
+  local ok, sprite = pcall(function()
+    if before and sequence ~= nil then prefs.open_sequence = sequence and 1 or 2 end
+    local opened = app.open(path)
+    return opened
+  end)
+  if before then pcall(function() prefs.open_sequence = before end) end
+  if not ok or not sprite then
     return base.error(-32603, "Failed to open file: " .. path)
   end
 
@@ -533,23 +1673,23 @@ function sprite_cmds.save_sprite(params)
   -- so the Godot auto-sync is triggered explicitly after the sprite's own file
   -- was written (suppressing the event path in case a future Aseprite does
   -- fire it, so the export never runs twice).
-  if path then
-    if app.fs.filePath(path) ~= "" and not app.fs.isDirectory(app.fs.filePath(path)) then
-      app.fs.makeAllDirectories(app.fs.filePath(path))
-    end
+  local function save(target, how)
     autosync.suppress = (autosync.suppress or 0) + 1
-    local ok_save, save_err = pcall(function()
-      if rename then
-        sprite:saveAs(path)
-      else
-        sprite:saveCopyAs(path)
-      end
-    end)
+    local ok, files, save_err = pcall(base.save_sprite_file, sprite, target, how)
     autosync.suppress = autosync.suppress - 1
-    if not ok_save then
-      return base.error(-32603, "Save failed: " .. tostring(save_err))
-    end
+    if not ok then return nil, base.error(-32603, "Save failed: " .. tostring(files)) end
+    return files, save_err
+  end
+  if path then
+    if path == "" then return base.error_invalid_params("path is empty") end
+    local files, save_err = save(path, rename and "as" or "copy")
+    if save_err then return save_err end
     local resolved, exists, rewritten = base.resolve_saved_path(path)
+    if #files > 1 then
+      -- A numbered sequence: name the files that are really there.
+      resolved = base.resolve_saved_path(files[1])
+      exists = true
+    end
     local sync = nil
     if rename or autosync.same_path(resolved, sprite.filename) then
       sync = autosync.after_save(sprite, "save_sprite")
@@ -560,18 +1700,16 @@ function sprite_cmds.save_sprite(params)
       exists = exists,
       path_rewritten = rewritten,
       saved_as_copy = not rename,
+      files = #files > 1 and files or nil,
+      note = #files > 1 and "This file type holds one frame, so every frame was saved to its own file" or nil,
       autosync = sync,
     })
   elseif sprite.filename and sprite.filename ~= "" and sprite.filename ~= "Sprite" then
-    autosync.suppress = (autosync.suppress or 0) + 1
-    local ok_save, save_err = pcall(function() sprite:saveAs(sprite.filename) end)
-    autosync.suppress = autosync.suppress - 1
-    if not ok_save then
-      return base.error(-32603, "Save failed: " .. tostring(save_err))
-    end
-    local resolved, exists = base.resolve_saved_path(sprite.filename)
+    local files, save_err = save(sprite.filename, "as")
+    if save_err then return save_err end
+    local resolved, exists = base.resolve_saved_path(files[1])
     local sync = autosync.after_save(sprite, "save_sprite")
-    return base.success({ filename = resolved, exists = exists, autosync = sync })
+    return base.success({ filename = resolved, exists = exists, files = #files > 1 and files or nil, autosync = sync })
   else
     return base.error_invalid_params(
       "Sprite has no filename. Please provide a 'path' parameter to save to.")
@@ -579,30 +1717,15 @@ function sprite_cmds.save_sprite(params)
 end
 
 function sprite_cmds.close_sprite(params)
-  local sprite
-  local filename = base.optional_string(params, "filename", nil)
-
-  if filename then
-    for _, s in ipairs(app.sprites) do
-      if s.filename == filename or s.filename:match("[/\\]" .. filename .. "$") then
-        sprite = s
-        break
-      end
-    end
-    if not sprite then
-      return base.error(-32001, "Sprite not found: " .. filename)
-    end
-  else
-    sprite = app.sprite
-    if not sprite then return base.error_no_sprite() end
-  end
+  local sprite, err = base.sprite_or_active(params, true)
+  if err then return err end
 
   sprite:close()
   return base.success({ closed = true })
 end
 
 function sprite_cmds.get_sprite_info(params)
-  local sprite, err = base.get_sprite()
+  local sprite, err = base.sprite_or_active(params)
   if err then return err end
 
   local layers_info = {}
@@ -659,11 +1782,19 @@ function sprite_cmds.list_open_sprites(params)
   return base.success({ sprites = sprites, count = #sprites })
 end
 
--- Resolve a sprite by stable `id` (preferred, unambiguous) or `filename`.
-function base.resolve_sprite(params)
-  local id = params.id
-  if id ~= nil then
-    local want = base.to_int(id)
+-- The sprite named by `id` or `filename`, or the active one when neither is given.
+function base.sprite_or_active(params, exact)
+  if params.id == nil and params.filename == nil then return base.get_sprite() end
+  return base.resolve_sprite(params, exact)
+end
+
+-- Resolve a sprite by stable `id` (preferred, unambiguous) or `filename`: the
+-- whole path, or the last part of it. exact: the name without its type is not
+-- enough (to close a sprite).
+function base.resolve_sprite(params, exact)
+  if params.id ~= nil then
+    local want, err = base.int(params, "id")
+    if err then return nil, err end
     for _, s in ipairs(app.sprites) do
       if s.id == want then return s, nil end
     end
@@ -671,12 +1802,29 @@ function base.resolve_sprite(params)
   end
   local filename = params.filename
   if filename ~= nil and type(filename) == "string" and filename ~= "" then
+    local function plain(p) return (p:gsub("\\", "/")) end
+    local want = plain(filename)
+    local found = {}
     for _, s in ipairs(app.sprites) do
-      if s.filename == filename or s.filename:match("[/\\]" .. filename .. "$") then
-        return s, nil
+      if plain(s.filename) == want then found[#found + 1] = s end
+    end
+    if #found == 0 then
+      for _, s in ipairs(app.sprites) do
+        if plain(s.filename):sub(-#want - 1) == "/" .. want then found[#found + 1] = s end
       end
     end
-    return nil, base.error(-32001, "Sprite not found: " .. filename)
+    if #found == 0 and not exact and app.fs.fileExtension(filename) == "" then
+      -- The name without its type.
+      for _, s in ipairs(app.sprites) do
+        if app.fs.fileTitle(s.filename) == filename then found[#found + 1] = s end
+      end
+    end
+    if #found == 1 then return found[1], nil end
+    if #found == 0 then return nil, base.error(-32001, "Sprite not found: " .. filename) end
+    local ids = {}
+    for i, s in ipairs(found) do ids[i] = tostring(s.id) end
+    return nil, base.error_invalid_params(string.format(
+      "%d open sprites are named '%s'. Say which one by its id (%s; see list_open_sprites)", #found, filename, table.concat(ids, ", ")))
   end
   return nil, base.error_invalid_params("Provide a sprite 'id' (from list_open_sprites) or 'filename'")
 end
@@ -692,27 +1840,28 @@ function sprite_cmds.resize_sprite(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local width, err2 = base.require_number(params, "width")
+  local n, err2 = base.ints(params, { { "width", { min = 1, max = 65535 } }, { "height", { min = 1, max = 65535 } } })
+  err2 = err2 or base.check_canvas(n.width, n.height)
   if err2 then return err2 end
-  local height, err3 = base.require_number(params, "height")
-  if err3 then return err3 end
 
   local scale_content = base.optional_bool(params, "scale_content", true)
   local method = base.optional_string(params, "method", "nearest")
 
-  if scale_content then
-    app.command.SpriteSize {
-      ui = false,
-      width = width,
-      height = height,
-      method = method,
-    }
-  else
-    app.command.CanvasSize {
-      ui = false,
-      width = width,
-      height = height,
-    }
+  if sprite.width ~= n.width or sprite.height ~= n.height then
+    if scale_content then
+      app.command.SpriteSize {
+        ui = false,
+        width = n.width,
+        height = n.height,
+        method = method,
+      }
+    else
+      -- CanvasSize knows no width/height; the bounds keep the top left corner.
+      app.command.CanvasSize { ui = false, bounds = Rectangle(0, 0, n.width, n.height), trimOutside = false }
+    end
+  end
+  if sprite.width ~= n.width or sprite.height ~= n.height then
+    return base.error(-32603, string.format("Aseprite did not resize the sprite: it is %dx%d", sprite.width, sprite.height))
   end
 
   return base.success({
@@ -727,9 +1876,19 @@ function sprite_cmds.crop_sprite(params)
 
   local mode = base.optional_string(params, "mode", "content")
   if mode == "selection" then
-    app.command.CropSprite()
+    if sprite.selection.isEmpty then
+      return base.error_invalid_params("Nothing is selected. Use select_rect first, or mode 'content'")
+    end
+    local area = geometry.clamp_rect(sprite.selection.bounds, sprite)
+    if area.width < 1 or area.height < 1 then return base.error_invalid_params("The selection is outside the canvas") end
+    app.transaction("Crop Sprite", function() sprite:crop(area) end)
   else
-    app.command.AutocropSprite()
+    local any = false
+    for i = 1, #sprite.frames do
+      if not base.render(sprite, i):isEmpty() then any = true break end
+    end
+    if not any then return base.error_invalid_params("The sprite has no visible content to crop to") end
+    app.command.AutocropSprite { ui = false }
   end
 
   return base.success({
@@ -742,10 +1901,17 @@ function sprite_cmds.flatten_sprite(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  app.command.FlattenLayers()
+  local visible = 0
+  for _, l in ipairs(sprite.layers) do if l.isVisible then visible = visible + 1 end end
+  if visible == 0 then return base.error_invalid_params("No layer is visible, so there is nothing to flatten") end
+  -- Without visibleOnly Aseprite would also draw the hidden layers.
+  app.command.FlattenLayers { ui = false, visibleOnly = true }
 
+  local hidden = 0
+  for _, l in ipairs(sprite.layers) do if not l.isVisible then hidden = hidden + 1 end end
   return base.success({
     layers = #sprite.layers,
+    hidden_layers_kept = hidden > 0 and hidden or nil,
   })
 end
 
@@ -753,30 +1919,17 @@ function sprite_cmds.get_sprite_screenshot(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local frame_num = base.optional_number(params, "frame", nil)
-  if frame_num then
-    app.frame = sprite.frames[frame_num]
-  end
+  local frame, err2 = base.frame(sprite, params)
+  if err2 then return err2 end
 
-  local tmp_path = app.fs.tempPath .. app.fs.pathSeparator .. "mcp_screenshot.png"
-  local flat = Image(sprite.spec)
-  flat:drawSprite(sprite, app.frame.frameNumber)
+  local data, err3 = base.png_bytes(base.render(sprite, frame.frameNumber))
+  if err3 then return err3 end
 
-  flat:saveAs(tmp_path)
-  local f = io.open(tmp_path, "rb")
-  if not f then
-    return base.error(-32603, "Failed to capture screenshot")
-  end
-  local data = f:read("*a")
-  f:close()
-  os.remove(tmp_path)
-
-  local b64 = _G.MCP_BASE64
   return base.success({
-    image = b64.encode(data),
+    image = _G.MCP_BASE64.encode(data),
     width = sprite.width,
     height = sprite.height,
-    frame = app.frame.frameNumber,
+    frame = frame.frameNumber,
   })
 end
 
@@ -784,21 +1937,20 @@ function sprite_cmds.set_sprite_grid(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local gw, err2 = base.require_number(params, "grid_width")
+  local n, err2 = base.ints(params, {
+    { "grid_width", { min = 1, max = 65535 } }, { "grid_height", { min = 1, max = 65535 } },
+    { "origin_x", { min = -65535, max = 65535, default = 0 } }, { "origin_y", { min = -65535, max = 65535, default = 0 } },
+  })
   if err2 then return err2 end
-  local gh, err3 = base.require_number(params, "grid_height")
-  if err3 then return err3 end
 
-  local ox = base.optional_number(params, "origin_x", 0)
-  local oy = base.optional_number(params, "origin_y", 0)
+  sprite.gridBounds = Rectangle(n.origin_x, n.origin_y, n.grid_width, n.grid_height)
 
-  sprite.gridBounds = Rectangle(ox, oy, gw, gh)
-
+  local g = sprite.gridBounds
   return base.success({
-    grid_width = gw,
-    grid_height = gh,
-    origin_x = ox,
-    origin_y = oy,
+    grid_width = g.width,
+    grid_height = g.height,
+    origin_x = g.x,
+    origin_y = g.y,
   })
 end
 
@@ -863,6 +2015,16 @@ function layer_cmds.add_layer(params)
       return base.error_invalid_params("Parent group not found or not a group: " .. parent_name)
     end
   end
+  local ref = nil
+  if below_name then
+    ref = base.find_layer(sprite, below_name)
+    if not ref then return base.error_layer_not_found(below_name) end
+    if ref.isBackground then return base.error_invalid_params("Nothing can be below the background layer '" .. below_name .. "'") end
+    if parent_layer and ref.parent ~= parent_layer then
+      return base.error_invalid_params(string.format("Layer '%s' is not in the group '%s'", below_name, parent_name))
+    end
+    if ref.parent ~= sprite then parent_layer = ref.parent end
+  end
 
   local layer
   app.transaction("Add Layer", function()
@@ -879,12 +2041,12 @@ function layer_cmds.add_layer(params)
 
     if layer then
       if name then layer.name = name end
-      if parent_layer then layer.parent = parent_layer end
-      if below_name then
-        local ref = base.find_layer(sprite, below_name)
-        if ref and ref.parent == layer.parent then
-          layer.stackIndex = ref.stackIndex
-        end
+      local into = parent_layer or sprite
+      if (parent_layer or ref) and layer.parent ~= into then layer.parent = into end
+      if ref then
+        local at = ref.stackIndex
+        if layer.stackIndex < at then at = at - 1 end
+        layer.stackIndex = at
       end
     end
   end)
@@ -906,6 +2068,7 @@ function layer_cmds.add_layer(params)
     is_tilemap = layer.isTilemap or false,
     stack_index = layer.stackIndex,
     parent = (layer.parent and layer.parent ~= sprite) and layer.parent.name or nil,
+    note = base.same_name_note(sprite, layer.name),
   })
 end
 
@@ -916,8 +2079,11 @@ function layer_cmds.delete_layer(params)
   local name, err2 = base.require_string(params, "name")
   if err2 then return err2 end
 
-  local layer = base.find_layer(sprite, name)
-  if not layer then return base.error_layer_not_found(name) end
+  local layer, err3 = base.one_layer(sprite, name)
+  if err3 then return err3 end
+  if #sprite.layers == 1 and layer.parent == sprite then
+    return base.error_invalid_params("'" .. name .. "' is the only layer of the sprite and cannot be deleted")
+  end
 
   app.transaction("Delete Layer", function()
     sprite:deleteLayer(layer)
@@ -942,7 +2108,7 @@ function layer_cmds.rename_layer(params)
     layer.name = new_name
   end)
 
-  return base.success({ old_name = name, new_name = new_name })
+  return base.success({ old_name = name, new_name = new_name, note = base.same_name_note(sprite, new_name) })
 end
 
 function layer_cmds.set_layer_visibility(params)
@@ -975,15 +2141,19 @@ function layer_cmds.set_layer_opacity(params)
   if err2 then return err2 end
   local opacity, err3 = base.require_number(params, "opacity")
   if err3 then return err3 end
+  if not (opacity >= 0 and opacity <= 255) then return base.error_invalid_params("opacity must be from 0 to 255, got " .. base.show(opacity)) end
 
   local layer = base.find_layer(sprite, name)
   if not layer then return base.error_layer_not_found(name) end
+  if layer.isBackground then
+    return base.error_invalid_params("'" .. name .. "' is the background layer, which is always opaque")
+  end
 
   app.transaction("Set Layer Opacity", function()
-    layer.opacity = math.floor(math.max(0, math.min(255, opacity)))
+    layer.opacity = math.floor(opacity + 0.5)
   end)
 
-  return base.success({ name = name, opacity = layer.opacity })
+  return base.success({ name = name, opacity = layer.opacity, note = base.same_name_note(sprite, name) })
 end
 
 function layer_cmds.set_layer_blend_mode(params)
@@ -1015,6 +2185,11 @@ function layer_cmds.set_layer_blend_mode(params)
     saturation = BlendMode.HSL_SATURATION,
     color = BlendMode.HSL_COLOR,
     luminosity = BlendMode.HSL_LUMINOSITY,
+    -- The names get_layers reports.
+    hsl_hue = BlendMode.HSL_HUE,
+    hsl_saturation = BlendMode.HSL_SATURATION,
+    hsl_color = BlendMode.HSL_COLOR,
+    hsl_luminosity = BlendMode.HSL_LUMINOSITY,
     addition = BlendMode.ADDITION,
     subtract = BlendMode.SUBTRACT,
     divide = BlendMode.DIVIDE,
@@ -1038,17 +2213,19 @@ function layer_cmds.reorder_layer(params)
 
   local name, err2 = base.require_string(params, "name")
   if err2 then return err2 end
-  local stack_index, err3 = base.require_number(params, "stack_index")
-  if err3 then return err3 end
 
   local layer = base.find_layer(sprite, name)
   if not layer then return base.error_layer_not_found(name) end
+  if layer.isBackground then return base.error_invalid_params("'" .. name .. "' is the background layer, which is always the lowest") end
+  local siblings = layer.parent.layers
+  local stack_index, err3 = base.int(params, "stack_index", { min = siblings[1].isBackground and 2 or 1, max = #siblings })
+  if err3 then return err3 end
 
   app.transaction("Reorder Layer", function()
-    layer.stackIndex = math.floor(stack_index)
+    layer.stackIndex = stack_index
   end)
 
-  return base.success({ name = name, stack_index = layer.stackIndex })
+  return base.success({ name = name, stack_index = layer.stackIndex, note = base.same_name_note(sprite, name) })
 end
 
 function layer_cmds.duplicate_layer(params)
@@ -1061,20 +2238,25 @@ function layer_cmds.duplicate_layer(params)
   local layer = base.find_layer(sprite, name)
   if not layer then return base.error_layer_not_found(name) end
 
+  local before = #base.all_layers(sprite)
   app.layer = layer
   app.command.DuplicateLayer()
 
   local new_layer = app.layer
+  if #base.all_layers(sprite) <= before or not new_layer or new_layer == layer then
+    return base.error(-32603, "Aseprite did not duplicate the layer '" .. name .. "'")
+  end
   local new_name = base.optional_string(params, "new_name", nil)
-  if new_name and new_layer then
+  if new_name and new_name ~= "" then
     app.transaction("Rename Duplicated Layer", function()
       new_layer.name = new_name
     end)
   end
 
   return base.success({
-    name = new_layer and new_layer.name or "unknown",
-    stack_index = new_layer and new_layer.stackIndex or 0,
+    name = new_layer.name,
+    stack_index = new_layer.stackIndex,
+    note = base.same_name_note(sprite, new_layer.name),
   })
 end
 
@@ -1085,13 +2267,25 @@ function layer_cmds.merge_layer_down(params)
   local name, err2 = base.require_string(params, "name")
   if err2 then return err2 end
 
-  local layer = base.find_layer(sprite, name)
-  if not layer then return base.error_layer_not_found(name) end
+  local layer, err3 = base.one_layer(sprite, name)
+  if err3 then return err3 end
+  if layer.isGroup then return base.error_invalid_params("'" .. name .. "' is a group. Merge the layers inside it, or use flatten_sprite") end
+  if layer.isTilemap then return base.error_invalid_params("'" .. name .. "' is a tilemap layer and cannot be merged") end
+  local below = layer.stackIndex > 1 and layer.parent.layers[layer.stackIndex - 1] or nil
+  if not below then return base.error_invalid_params("There is no layer below '" .. name .. "' to merge it with") end
+  if below.isGroup or below.isTilemap then
+    return base.error_invalid_params(string.format("The layer below '%s' is %s ('%s'), which nothing can be merged into",
+      name, below.isGroup and "a group" or "a tilemap layer", below.name))
+  end
+  local into, before = below.name, #base.all_layers(sprite)
 
   app.layer = layer
   app.command.MergeDownLayer()
+  if #base.all_layers(sprite) ~= before - 1 then
+    return base.error(-32603, "Aseprite did not merge the layer '" .. name .. "'")
+  end
 
-  return base.success({ merged = name })
+  return base.success({ merged = name, into = into })
 end
 
 ----------------------------------------------------------------------
@@ -1107,7 +2301,7 @@ function frame_cmds.get_frames(params)
   for i, frame in ipairs(sprite.frames) do
     frames[i] = {
       number = frame.frameNumber,
-      duration_ms = math.floor(frame.duration * 1000),
+      duration_ms = base.ms(frame),
     }
   end
 
@@ -1122,33 +2316,26 @@ function frame_cmds.add_frame(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local after = base.optional_number(params, "after", nil)
+  local after, err2 = base.frame(sprite, params, "after")
+  if err2 then return err2 end
   local copy = base.optional_bool(params, "copy", false)
 
-  local new_frame
+  local at = after.frameNumber + 1
   app.transaction("Add Frame", function()
-    if after then
-      new_frame = sprite:newFrame(sprite.frames[after])
-    else
-      new_frame = sprite:newFrame(app.frame)
-    end
-
-    if not copy and new_frame then
-      for _, layer in ipairs(sprite.layers) do
+    sprite:newFrame(after)
+    if not copy then
+      for _, layer in ipairs(base.all_layers(sprite)) do
         if not layer.isGroup then
-          local ok, cel = pcall(function() return sprite:cel(layer, new_frame) end)
-          if ok and cel then
-            sprite:deleteCel(cel)
-          end
+          local cel = layer:cel(at)
+          if cel then sprite:deleteCel(cel) end
         end
       end
     end
   end)
+  app.frame = sprite.frames[at]
 
-  -- Sprite:newFrame() returns a handle whose frameNumber reports the REFERENCE
-  -- frame, not the created one. app.frame is the newly created frame.
   return base.success({
-    frame = app.frame and app.frame.frameNumber or #sprite.frames,
+    frame = at,
     total_frames = #sprite.frames,
   })
 end
@@ -1157,46 +2344,39 @@ function frame_cmds.delete_frame(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local frame_num, err2 = base.require_number(params, "frame")
+  if params.frame == nil then return base.error_invalid_params("Missing required number parameter: frame") end
+  local frame, err2 = base.frame(sprite, params)
   if err2 then return err2 end
-
-  if frame_num < 1 or frame_num > #sprite.frames then
-    return base.error_invalid_params(
-      string.format("Frame %d out of range (1-%d)", frame_num, #sprite.frames))
-  end
 
   if #sprite.frames <= 1 then
     return base.error(-32603, "Cannot delete the last frame")
   end
 
+  local n = frame.frameNumber
   app.transaction("Delete Frame", function()
-    sprite:deleteFrame(sprite.frames[frame_num])
+    sprite:deleteFrame(sprite.frames[n])
   end)
 
-  return base.success({ deleted = frame_num, total_frames = #sprite.frames })
+  return base.success({ deleted = n, total_frames = #sprite.frames })
 end
 
 function frame_cmds.set_frame_duration(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local frame_num, err2 = base.require_number(params, "frame")
+  if params.frame == nil then return base.error_invalid_params("Missing required number parameter: frame") end
+  local frame, err2 = base.frame(sprite, params)
   if err2 then return err2 end
-  local duration_ms, err3 = base.require_number(params, "duration_ms")
+  local ms, err3 = base.duration(params, "duration_ms")
   if err3 then return err3 end
 
-  if frame_num < 1 or frame_num > #sprite.frames then
-    return base.error_invalid_params(
-      string.format("Frame %d out of range (1-%d)", frame_num, #sprite.frames))
-  end
-
   app.transaction("Set Frame Duration", function()
-    sprite.frames[frame_num].duration = duration_ms / 1000.0
+    frame.duration = ms / 1000.0
   end)
 
   return base.success({
-    frame = frame_num,
-    duration_ms = duration_ms,
+    frame = frame.frameNumber,
+    duration_ms = base.ms(frame),
   })
 end
 
@@ -1204,26 +2384,21 @@ function frame_cmds.set_frame_range_duration(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local from, err2 = base.require_number(params, "from_frame")
+  local from, to, err2 = base.frame_range(sprite, params)
   if err2 then return err2 end
-  local to, err3 = base.require_number(params, "to_frame")
+  local ms, err3 = base.duration(params, "duration_ms")
   if err3 then return err3 end
-  local duration_ms, err4 = base.require_number(params, "duration_ms")
-  if err4 then return err4 end
-
-  from = math.max(1, math.floor(from))
-  to = math.min(#sprite.frames, math.floor(to))
 
   app.transaction("Set Frame Range Duration", function()
     for i = from, to do
-      sprite.frames[i].duration = duration_ms / 1000.0
+      sprite.frames[i].duration = ms / 1000.0
     end
   end)
 
   return base.success({
     from_frame = from,
     to_frame = to,
-    duration_ms = duration_ms,
+    duration_ms = ms,
     frames_updated = to - from + 1,
   })
 end
@@ -1232,35 +2407,31 @@ function frame_cmds.set_active_frame(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local frame_num, err2 = base.require_number(params, "frame")
+  if params.frame == nil then return base.error_invalid_params("Missing required number parameter: frame") end
+  local frame, err2 = base.frame(sprite, params)
   if err2 then return err2 end
 
-  if frame_num < 1 or frame_num > #sprite.frames then
-    return base.error_invalid_params(
-      string.format("Frame %d out of range (1-%d)", frame_num, #sprite.frames))
-  end
+  app.frame = frame
 
-  app.frame = sprite.frames[frame_num]
-
-  return base.success({ active_frame = frame_num })
+  return base.success({ active_frame = app.frame.frameNumber })
 end
 
 function frame_cmds.duplicate_frame(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local frame_num = base.optional_number(params, "frame", nil)
-  local source_frame = frame_num and sprite.frames[frame_num] or app.frame
+  local source, err2 = base.frame(sprite, params)
+  if err2 then return err2 end
 
-  local src_number = source_frame.frameNumber
+  local n = source.frameNumber
   app.transaction("Duplicate Frame", function()
-    sprite:newFrame(source_frame)
+    sprite:newFrame(source)
   end)
+  app.frame = sprite.frames[n + 1]
 
-  -- newFrame() returns the reference frame's number; app.frame is the new one.
   return base.success({
-    source_frame = src_number,
-    new_frame = app.frame and app.frame.frameNumber or #sprite.frames,
+    source_frame = n,
+    new_frame = n + 1,
     total_frames = #sprite.frames,
   })
 end
@@ -1269,51 +2440,58 @@ function frame_cmds.reverse_frames(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local from, err2 = base.require_number(params, "from_frame")
+  -- The two ends may come in either order.
+  local n, err2 = base.ints(params, { { "from_frame", { min = 1, max = #sprite.frames } }, { "to_frame", { min = 1, max = #sprite.frames } } })
   if err2 then return err2 end
-  local to, err3 = base.require_number(params, "to_frame")
-  if err3 then return err3 end
-
-  from = base.to_int(from)
-  to = base.to_int(to)
-  if from > to then from, to = to, from end
-  from = math.max(1, from)
-  to = math.min(#sprite.frames, to)
+  local from, to = math.min(n.from_frame, n.to_frame), math.max(n.from_frame, n.to_frame)
   if to <= from then
     return base.error_invalid_params("Need at least 2 frames in range to reverse")
   end
+  local changes = false
+  if sprite.colorMode == ColorMode.INDEXED and #sprite.palettes > 1 then
+    local first = color_util.palette(sprite, from).frameNumber
+    for i = from + 1, to do changes = changes or color_util.palette(sprite, i).frameNumber ~= first end
+  end
+  if changes then
+    return base.error_invalid_params("The palette of this indexed sprite changes in these frames and would not move along, so the colors would change. Nothing was reversed. Change the sprite to RGB first")
+  end
 
-  -- Implemented against the Sprite API directly: app.range + app.command is
-  -- unreliable headless (the range selection does not stick), and index-
-  -- assigning into app.range.frames raises a __setters error.
+  -- The cels themselves change places (through a spare frame at the end), so
+  -- their opacity, z-index, user data and links move along. app.range +
+  -- ReverseFrames is unreliable headless.
   app.transaction("Reverse Frames", function()
-    -- Snapshot every cel and frame duration in the range.
-    local snap = {}
-    local durations = {}
-    for i = from, to do
-      snap[i] = {}
-      durations[i] = sprite.frames[i].duration
-      for li, lay in ipairs(sprite.layers) do
-        local c = lay:cel(i)
-        if c then
-          snap[i][li] = { image = c.image:clone(), pos = c.position, opacity = c.opacity }
+    local last = #sprite.frames
+    local spare = last + 1
+    local ranges = {}
+    for i, t in ipairs(sprite.tags) do ranges[i] = { t, t.fromFrame.frameNumber, t.toFrame.frameNumber } end
+    sprite:newEmptyFrame(spare)
+    for _, layer in ipairs(base.all_layers(sprite)) do
+      if not layer.isGroup then
+        for k = 0, (to - from + 1) // 2 - 1 do
+          local i, j = from + k, to - k
+          local a, b = layer:cel(i), layer:cel(j)
+          if layer.isBackground then
+            -- Background cels always fill the canvas and cannot be taken away.
+            if a and b then
+              local ia, ib = a.image:clone(), b.image:clone()
+              a.image, b.image = ib, ia
+            end
+          else
+            if a then a.frameNumber = spare end
+            if b then b.frameNumber = i end
+            a = layer:cel(spare)
+            if a then a.frameNumber = j end
+          end
         end
       end
     end
-    -- Write them back reversed (cels and durations together).
-    for i = from, to do
-      local src_idx = to - (i - from)
-      local src = snap[src_idx]
-      sprite.frames[i].duration = durations[src_idx]
-      for li, lay in ipairs(sprite.layers) do
-        local d = src[li]
-        if d then
-          local cel = sprite:newCel(lay, i, d.image, d.pos)
-          cel.opacity = d.opacity
-        elseif lay:cel(i) then
-          sprite:deleteCel(lay, i)
-        end
-      end
+    sprite:deleteFrame(sprite.frames[spare])
+    for k = 0, (to - from + 1) // 2 - 1 do
+      local f, g = sprite.frames[from + k], sprite.frames[to - k]
+      f.duration, g.duration = g.duration, f.duration
+    end
+    for _, r in ipairs(ranges) do
+      if r[1].fromFrame.frameNumber ~= r[2] or r[1].toFrame.frameNumber ~= r[3] then base.set_tag_frames(sprite, r[1], r[2], r[3]) end
     end
   end)
 
@@ -1333,26 +2511,19 @@ function cel_cmds.get_cel(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local layer_name, err2 = base.require_string(params, "layer")
+  local layer, frame_num, cel, err2 = base.cel_target(sprite, params)
   if err2 then return err2 end
-  local frame_num, err3 = base.require_number(params, "frame")
-  if err3 then return err3 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-
-  local cel = layer:cel(frame_num)
   if not cel then
     return base.success({
       exists = false,
-      layer = layer_name,
+      layer = layer.name,
       frame = frame_num,
     })
   end
 
   return base.success({
     exists = true,
-    layer = layer_name,
+    layer = layer.name,
     frame = frame_num,
     x = cel.position.x,
     y = cel.position.y,
@@ -1366,76 +2537,63 @@ function cel_cmds.set_cel_position(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local layer_name, err2 = base.require_string(params, "layer")
+  local layer, frame_num, cel, err2 = base.cel_target(sprite, params)
   if err2 then return err2 end
-  local frame_num, err3 = base.require_number(params, "frame")
+  local n, err3 = base.ints(params, { { "x", coord = true, cel = true }, { "y", coord = true, cel = true } })
   if err3 then return err3 end
-  local x, err4 = base.require_number(params, "x")
-  if err4 then return err4 end
-  local y, err5 = base.require_number(params, "y")
-  if err5 then return err5 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-
-  local cel = layer:cel(frame_num)
   if not cel then
-    return base.error(-32001, string.format("No cel at layer '%s' frame %d", layer_name, frame_num))
+    return base.error(-32001, string.format("No cel at layer '%s' frame %d", layer.name, frame_num))
+  end
+  if layer.isBackground then
+    return base.error_invalid_params("'" .. layer.name .. "' is the background layer, which always fills the canvas and cannot be moved")
   end
 
   app.transaction("Set Cel Position", function()
-    cel.position = Point(x, y)
+    cel.position = Point(n.x, n.y)
   end)
 
-  return base.success({ layer = layer_name, frame = frame_num, x = x, y = y })
+  return base.success({ layer = layer.name, frame = frame_num, x = cel.position.x, y = cel.position.y })
 end
 
 function cel_cmds.set_cel_opacity(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local layer_name, err2 = base.require_string(params, "layer")
+  local layer, frame_num, cel, err2 = base.cel_target(sprite, params)
   if err2 then return err2 end
-  local frame_num, err3 = base.require_number(params, "frame")
+  local opacity, err3 = base.require_number(params, "opacity")
   if err3 then return err3 end
-  local opacity, err4 = base.require_number(params, "opacity")
-  if err4 then return err4 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-
-  local cel = layer:cel(frame_num)
+  if not (opacity >= 0 and opacity <= 255) then return base.error_invalid_params("opacity must be from 0 to 255, got " .. base.show(opacity)) end
   if not cel then
-    return base.error(-32001, string.format("No cel at layer '%s' frame %d", layer_name, frame_num))
+    return base.error(-32001, string.format("No cel at layer '%s' frame %d", layer.name, frame_num))
+  end
+  if layer.isBackground then
+    return base.error_invalid_params("'" .. layer.name .. "' is the background layer, which is always opaque")
   end
 
   app.transaction("Set Cel Opacity", function()
-    cel.opacity = math.floor(math.max(0, math.min(255, opacity)))
+    cel.opacity = math.floor(opacity + 0.5)
   end)
 
-  return base.success({ layer = layer_name, frame = frame_num, opacity = cel.opacity })
+  return base.success({ layer = layer.name, frame = frame_num, opacity = cel.opacity })
 end
 
 function cel_cmds.clear_cel(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local layer_name, err2 = base.require_string(params, "layer")
+  local layer, frame_num, cel, err2 = base.cel_target(sprite, params)
   if err2 then return err2 end
-  local frame_num, err3 = base.require_number(params, "frame")
-  if err3 then return err3 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-
-  local cel = layer:cel(frame_num)
   if cel then
     app.transaction("Clear Cel", function()
       sprite:deleteCel(cel)
     end)
   end
 
-  return base.success({ layer = layer_name, frame = frame_num, cleared = true })
+  return base.success({
+    layer = layer.name, frame = frame_num, cleared = cel ~= nil,
+    note = not cel and "There was nothing on this layer and frame" or nil,
+  })
 end
 
 function cel_cmds.link_cels(params)
@@ -1444,18 +2602,14 @@ function cel_cmds.link_cels(params)
 
   local layer_name, err2 = base.require_string(params, "layer")
   if err2 then return err2 end
-  local from_frame, err3 = base.require_number(params, "from_frame")
-  if err3 then return err3 end
-  local to_frame, err4 = base.require_number(params, "to_frame")
-  if err4 then return err4 end
-
   local layer = base.find_layer(sprite, layer_name)
   if not layer then return base.error_layer_not_found(layer_name) end
-
-  from_frame = math.max(1, base.to_int(from_frame))
-  to_frame = math.min(#sprite.frames, base.to_int(to_frame))
-  if to_frame <= from_frame then
-    return base.error_invalid_params("Need at least 2 frames in range to link")
+  if layer.isGroup then return base.error_invalid_params("'" .. layer_name .. "' is a group, which has no cels of its own. Name a layer inside it") end
+  local from_frame, to_frame, err3 = base.frame_range(sprite, params, 2)
+  if err3 then return err3 end
+  local src = layer:cel(from_frame)
+  if not src then
+    return base.error(-32001, string.format("No cel at layer '%s' frame %d, so there is nothing to share with the other frames", layer_name, from_frame))
   end
 
   -- Build the range from a pre-built plain table (index-assigning into
@@ -1465,44 +2619,54 @@ function cel_cmds.link_cels(params)
   for i = from_frame, to_frame do
     sel[#sel + 1] = sprite.frames[i]
   end
+  local old_layer, old_frame = app.layer, app.frame
   app.layer = layer
   app.frame = sprite.frames[from_frame]
 
-  local linked_via_command = false
+  -- The command works on what is selected in the timeline, and a hidden timeline
+  -- has no selection: show it for that moment.
+  local hidden = false
+  pcall(function() hidden = app.isUIAvailable and app.preferences.general.visible_timeline == false end)
+  if hidden then pcall(function() app.command.Timeline { open = true } end) end
   pcall(function()
     app.range.layers = { layer }
     app.range.frames = sel
     if not app.range.isEmpty and #app.range.frames >= 2 then
       app.command.LinkCels()
-      linked_via_command = true
     end
   end)
+  if hidden then pcall(function() app.command.Timeline { close = true } end) end
+  -- Linked cels share one image; look whether they really do.
+  local function all_linked()
+    local first = layer:cel(from_frame)
+    for i = from_frame + 1, to_frame do
+      local c = layer:cel(i)
+      if not first or not c or c.image.id ~= first.image.id then return false end
+    end
+    return true
+  end
+  local linked = all_linked()
 
-  -- Fallback: if the range didn't take, share the source frame's content across
+  -- Fallback: if the range didn't take, copy the source frame's content across
   -- the range so the frames are visually identical (content copy, not an engine
   -- link).
-  local method = "linked"
-  if not linked_via_command then
-    method = "content_copied"
+  if not linked then
     app.transaction("Link Cels (content copy)", function()
-      local src = layer:cel(from_frame)
       for i = from_frame + 1, to_frame do
-        if src then
-          local cel = sprite:newCel(layer, i, src.image, src.position)
-          cel.opacity = src.opacity
-        elseif layer:cel(i) then
-          sprite:deleteCel(layer, i)
-        end
+        local cel = sprite:newCel(layer, i, src.image, src.position)
+        cel.opacity = src.opacity
       end
     end)
   end
+  pcall(function() app.layer = old_layer; app.frame = old_frame end)
 
   return base.success({
     layer = layer_name,
     from_frame = from_frame,
     to_frame = to_frame,
-    linked = true,
-    method = method,
+    linked = linked,
+    method = linked and "linked" or "content_copied",
+    note = not linked and "The frames show the same picture now, but each has its own copy: a later change to one does not show in the others" or nil,
   })
 end
 
@@ -1511,66 +2675,82 @@ end
 ----------------------------------------------------------------------
 local drawing_cmds = {}
 
--- Helper: get target cel's image
-local function get_target_image(sprite, params)
-  local layer, err = base.get_target_layer(sprite, params)
-  if err then return nil, nil, nil, err end
-  local frame, err2 = base.get_target_frame(sprite, params)
-  if err2 then return nil, nil, nil, err2 end
-
-  local cel = layer:cel(frame.frameNumber)
-  if not cel then
-    local img = Image(sprite.spec)
-    img:clear()
-    cel = sprite:newCel(layer, frame, img, Point(0, 0))
-  end
-  return cel, layer, frame, nil
+function base.error_outside(sprite, x, y)
+  return base.error_invalid_params(string.format("%d,%d is outside the canvas (%dx%d, the first pixel is 0,0)", x, y, sprite.width, sprite.height))
 end
 
--- Aseprite bounds cels to their content, so after a partial draw the cel image
--- is smaller than the canvas. Writing outside it is silently dropped. Grow the
--- cel image (preserving existing content) so it covers the given rectangle.
-local function grow_cel_to_include(sprite, cel, px, py, pw, ph)
-  pw = pw or 1
-  ph = ph or 1
-  local b = Rectangle(cel.position.x, cel.position.y, cel.image.width, cel.image.height)
-  local u = b:union(Rectangle(px, py, pw, ph))
-  if u.x == b.x and u.y == b.y and u.width == b.width and u.height == b.height then
-    return cel
+-- Layer and frame for tools that only read pixels (tilemap layers are fine).
+function base.read_target(sprite, params)
+  local layer, err = base.get_target_layer(sprite, params)
+  if err then return nil, nil, err end
+  if not layer or layer.isGroup then return nil, nil, base.check_pixel_layer(layer) end
+  local frame, err2 = base.frame(sprite, params)
+  if err2 then return nil, nil, err2 end
+  return layer, frame, nil
+end
+
+-- The picture in the bytes of a PNG file, as RGB. Returns image, err.
+function base.rgb_from_png(bytes)
+  if bytes:sub(1, 4) ~= "\137PNG" then
+    return nil, base.error_invalid_params("The data is not a PNG picture (base64)")
   end
-  local ni = Image(u.width, u.height, sprite.colorMode)
-  ni:clear()
-  ni:drawImage(cel.image, Point(b.x - u.x, b.y - u.y))
-  cel.image = ni
-  cel.position = Point(u.x, u.y)
-  return cel
+  local tmp = app.fs.joinPath(app.fs.tempPath, "mcp_tmp.png")
+  local f = io.open(tmp, "wb")
+  if not f then return nil, base.error(-32603, "Failed to write temp file") end
+  f:write(bytes)
+  f:close()
+  local img = base.load_rgb(tmp)
+  os.remove(tmp)
+  if not img then return nil, base.error(-32603, "Failed to load image data: Aseprite cannot read this PNG") end
+  return img, nil
+end
+
+function base.draw_shape(params, shape, label)
+  local sprite, err = base.get_sprite()
+  if err then return err end
+
+  local n, e1 = base.ints(params, {
+    { "x", coord = true }, { "y", coord = true }, { "width", { min = 1, max = 65535 } }, { "height", { min = 1, max = 65535 } },
+    { "brush_size", { min = 1, max = 64, default = 1 } },
+  })
+  if e1 then return e1 end
+  local color, e2 = base.color(params, "color")
+  if e2 then return e2 end
+  local filled = base.optional_bool(params, "filled", true)
+  local layer, e3 = base.get_target_layer(sprite, params)
+  if e3 then return e3 end
+  local frame, e4 = base.get_target_frame(sprite, params)
+  if e4 then return e4 end
+
+  local half = n.brush_size // 2
+  local extra, e5 = base.use_tool(sprite, layer, frame, label, Rectangle(n.x - half, n.y - half, n.width + 2 * half, n.height + 2 * half), color, {
+    tool = (filled and "filled_" or "") .. shape,
+    brush = Brush(n.brush_size),
+    points = { Point(n.x, n.y), Point(n.x + n.width - 1, n.y + n.height - 1) },
+  })
+  if e5 then return e5 end
+
+  return base.success(base.merge({ x = n.x, y = n.y, width = n.width, height = n.height, filled = filled }, extra))
 end
 
 function drawing_cmds.put_pixel(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local x, err2 = base.require_number(params, "x")
+  local n, err2 = base.ints(params, { { "x", coord = true }, { "y", coord = true } })
   if err2 then return err2 end
-  local y, err3 = base.require_number(params, "y")
+  local color, err3 = base.color(params, "color")
   if err3 then return err3 end
-  local color_hex, err4 = base.require_string(params, "color")
+  local layer, frame, err4 = base.pixel_target(sprite, params)
   if err4 then return err4 end
+  if not geometry.in_bounds(n.x, n.y, sprite) then return base.error_outside(sprite, n.x, n.y) end
 
-  local cel, _, _, err5 = get_target_image(sprite, params)
-  if err5 then return err5 end
-
-  x = base.to_int(x)
-  y = base.to_int(y)
-  local color = color_util.from_hex(color_hex)
-  local pixel_val = color_util.color_to_pixel(color, sprite.colorMode, sprite.palettes[1])
-
-  app.transaction("Put Pixel", function()
-    grow_cel_to_include(sprite, cel, x, y, 1, 1)
-    cel.image:putPixel(x - cel.position.x, y - cel.position.y, pixel_val)
+  local pv = color_util.to_pixel(sprite, color, layer)
+  base.edit_cel(sprite, layer, frame.frameNumber, Rectangle(n.x, n.y, 1, 1), "Put Pixel", function(img, ox, oy)
+    img:putPixel(n.x - ox, n.y - oy, pv)
   end)
 
-  return base.success({ x = x, y = y, color = color_hex })
+  return base.success({ x = n.x, y = n.y, color = params.color, drawn_color = color_util.drawn_as(sprite, color, layer) })
 end
 
 function drawing_cmds.put_pixels(params)
@@ -1578,7 +2758,7 @@ function drawing_cmds.put_pixels(params)
   if err then return err end
 
   local pixels = params.pixels
-  if not pixels then
+  if not base.is_array(pixels) then
     return base.error_invalid_params("Missing required parameter: pixels (array)")
   end
 
@@ -1587,81 +2767,72 @@ function drawing_cmds.put_pixels(params)
     return base.success({ pixels_set = 0 })
   end
 
-  local cel, _, _, err2 = get_target_image(sprite, params)
+  local layer, frame, err2 = base.pixel_target(sprite, params)
   if err2 then return err2 end
 
-  local palette = sprite.palettes[1]
-  local cm = sprite.colorMode
-
-  -- Compute the bounding rectangle of all requested points and grow the cel
-  -- once so no write is silently dropped outside the existing cel bounds.
-  local minx, miny, maxx, maxy
+  -- Everything is checked before anything is drawn.
+  local list, outside, adjusted, known = {}, 0, 0, {}
+  local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
   for i = 1, pixel_count do
     local p = pixels[i]
-    if p and p.x and p.y and p.color then
-      local px, py = base.to_int(p.x), base.to_int(p.y)
-      if minx == nil then
-        minx, miny, maxx, maxy = px, py, px, py
-      else
-        if px < minx then minx = px end
-        if py < miny then miny = py end
-        if px > maxx then maxx = px end
-        if py > maxy then maxy = py end
-      end
+    local n, e = base.ints(p, { { "x", coord = true }, { "y", coord = true } })
+    if e then return base.error_invalid_params(string.format("pixel %d: %s", i, e.error.message)) end
+    local k = known[p.color]
+    if not k then
+      local c, e2 = base.color(p, "color")
+      if e2 then return base.error_invalid_params(string.format("pixel %d: %s", i, e2.error.message)) end
+      k = { color_util.to_pixel(sprite, c, layer), color_util.drawn_as(sprite, c, layer) ~= nil }
+      known[p.color] = k
+    end
+    if geometry.in_bounds(n.x, n.y, sprite) then
+      list[#list + 1] = { n.x, n.y, k[1] }
+      if k[2] then adjusted = adjusted + 1 end
+      if n.x < minx then minx = n.x end
+      if n.y < miny then miny = n.y end
+      if n.x > maxx then maxx = n.x end
+      if n.y > maxy then maxy = n.y end
+    else
+      outside = outside + 1
     end
   end
+  if #list == 0 then
+    return base.error_invalid_params(string.format("All %d pixels are outside the canvas (%dx%d)", pixel_count, sprite.width, sprite.height))
+  end
 
-  local set_count = 0
-  app.transaction("Put Pixels", function()
-    if minx ~= nil then
-      grow_cel_to_include(sprite, cel, minx, miny, maxx - minx + 1, maxy - miny + 1)
-    end
-    local img = cel.image
-    local ox, oy = cel.position.x, cel.position.y
-    for i = 1, pixel_count do
-      local p = pixels[i]
-      if p and p.x and p.y and p.color then
-        local color = color_util.from_hex(p.color)
-        local pv = color_util.color_to_pixel(color, cm, palette)
-        local lx = base.to_int(p.x) - ox
-        local ly = base.to_int(p.y) - oy
-        if lx >= 0 and ly >= 0 and lx < img.width and ly < img.height then
-          img:putPixel(lx, ly, pv)
-          set_count = set_count + 1
-        end
-      end
-    end
+  base.edit_cel(sprite, layer, frame.frameNumber, Rectangle(minx, miny, maxx - minx + 1, maxy - miny + 1), "Put Pixels", function(img, ox, oy)
+    for _, p in ipairs(list) do img:putPixel(p[1] - ox, p[2] - oy, p[3]) end
   end)
 
-  return base.success({ pixels_set = set_count })
+  return base.success({
+    pixels_set = #list,
+    pixels_outside_canvas = outside > 0 and outside or nil,
+    pixels_with_nearest_color = adjusted > 0 and adjusted or nil,
+  })
 end
 
 function drawing_cmds.get_pixel(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local x, err2 = base.require_number(params, "x")
+  local n, err2 = base.ints(params, { { "x", coord = true }, { "y", coord = true } })
   if err2 then return err2 end
-  local y, err3 = base.require_number(params, "y")
+  local layer, frame, err3 = base.read_target(sprite, params)
   if err3 then return err3 end
+  if not geometry.in_bounds(n.x, n.y, sprite) then return base.error_outside(sprite, n.x, n.y) end
 
-  local cel, _, _, err4 = get_target_image(sprite, params)
-  if err4 then return err4 end
-
-  local lx = x - cel.position.x
-  local ly = y - cel.position.y
-
-  if lx < 0 or ly < 0 or lx >= cel.image.width or ly >= cel.image.height then
-    return base.success({ x = x, y = y, color = "#00000000", alpha = 0 })
+  local img, pos = base.cel_pixels(sprite, layer, layer:cel(frame.frameNumber), Rectangle(n.x, n.y, 1, 1))
+  local color = Color { r = 0, g = 0, b = 0, a = 0 }
+  if img then
+    local lx, ly = n.x - pos.x, n.y - pos.y
+    if lx >= 0 and ly >= 0 and lx < img.width and ly < img.height then
+      color = color_util.of_pixel(sprite, img:getPixel(lx, ly), layer)
+    end
   end
 
-  local pv = cel.image:getPixel(lx, ly)
-  local color = color_util.pixel_to_color(pv, sprite.colorMode, sprite.palettes[1])
-
   return base.success({
-    x = x, y = y,
+    x = n.x, y = n.y,
     color = color_util.to_hex(color, true),
-    r = color.red, g = color.green, b = color.blue, a = color.alpha,
+    r = color.red, g = color.green, b = color.blue, a = color.alpha, alpha = color.alpha,
   })
 end
 
@@ -1670,44 +2841,43 @@ function drawing_cmds.get_image_data(params)
   if err then return err end
 
   local format = base.optional_string(params, "format", "base64_png")
-  local cel, _, _, err2 = get_target_image(sprite, params)
+  local layer, frame, err2 = base.read_target(sprite, params)
   if err2 then return err2 end
 
+  local img, pos = base.cel_pixels(sprite, layer, layer:cel(frame.frameNumber))
+  local empty = img == nil
+  if empty then img, pos = base.new_image(sprite, sprite.width, sprite.height), Point(0, 0) end
+
+  local answer = {
+    width = img.width,
+    height = img.height,
+    offset_x = pos.x,
+    offset_y = pos.y,
+    note = empty and "There is no cel on this layer and frame" or nil,
+  }
   if format == "hex_array" then
-    local pixels = {}
-    local palette = sprite.palettes[1]
-    for y = 0, cel.image.height - 1 do
-      for x = 0, cel.image.width - 1 do
-        local pv = cel.image:getPixel(x, y)
-        local c = color_util.pixel_to_color(pv, sprite.colorMode, palette)
-        pixels[#pixels + 1] = color_util.to_hex8(c)
+    if img.width * img.height > 4000000 then
+      return base.error_invalid_params(string.format("%dx%d pixels are too many for a list of colors. Use format base64_png", img.width, img.height))
+    end
+    local pixels, known = {}, {}
+    for y = 0, img.height - 1 do
+      for x = 0, img.width - 1 do
+        local pv = img:getPixel(x, y)
+        local h = known[pv]
+        if not h then
+          h = color_util.to_hex8(color_util.of_pixel(sprite, pv, layer))
+          known[pv] = h
+        end
+        pixels[#pixels + 1] = h
       end
     end
-    return base.success({
-      pixels = pixels,
-      width = cel.image.width,
-      height = cel.image.height,
-      offset_x = cel.position.x,
-      offset_y = cel.position.y,
-    })
+    answer.pixels = pixels
   else
-    local tmp = app.fs.tempPath .. app.fs.pathSeparator .. "mcp_tmp.png"
-    cel.image:saveAs(tmp)
-    local f = io.open(tmp, "rb")
-    if not f then return base.error(-32603, "Failed to save image data") end
-    local data = f:read("*a")
-    f:close()
-    os.remove(tmp)
-
-    local b64 = _G.MCP_BASE64
-    return base.success({
-      image = b64.encode(data),
-      width = cel.image.width,
-      height = cel.image.height,
-      offset_x = cel.position.x,
-      offset_y = cel.position.y,
-    })
+    local data, err3 = base.png_bytes(base.to_rgb(sprite, img, layer))
+    if err3 then return err3 end
+    answer.image = _G.MCP_BASE64.encode(data)
   end
+  return base.success(answer)
 end
 
 function drawing_cmds.set_image_data(params)
@@ -1715,11 +2885,14 @@ function drawing_cmds.set_image_data(params)
   if err then return err end
 
   local format = base.optional_string(params, "format", "base64_png")
-  local layer, err3 = base.get_target_layer(sprite, params)
+  local layer, frame, err2 = base.pixel_target(sprite, params)
+  if err2 then return err2 end
+  local at, err3 = base.ints(params, {
+    { "offset_x", coord = true, cel = true, default = 0 }, { "offset_y", coord = true, cel = true, default = 0 },
+  })
   if err3 then return err3 end
-  local frame, err4 = base.get_target_frame(sprite, params)
-  if err4 then return err4 end
 
+  local img
   if format == "hex_array" then
     -- Mirror get_image_data(hex_array): a flat row-major array of hex strings
     -- plus width/height.
@@ -1727,222 +2900,120 @@ function drawing_cmds.set_image_data(params)
     if not base.is_array(pixels) then
       return base.error_invalid_params("hex_array format requires 'pixels' (array of hex strings)")
     end
-    local width = base.to_int(base.optional_number(params, "width", nil))
-    local height = base.to_int(base.optional_number(params, "height", nil))
-    if not width or not height or width < 1 or height < 1 then
-      return base.error_invalid_params("hex_array format requires positive 'width' and 'height'")
-    end
-    if #pixels < width * height then
+    local n, err4 = base.ints(params, { { "width", { min = 1, max = 65535 } }, { "height", { min = 1, max = 65535 } } })
+    if err4 then return err4 end
+    if #pixels ~= n.width * n.height then
       return base.error_invalid_params(string.format(
-        "pixels array has %d entries but width*height = %d", #pixels, width * height))
+        "pixels array has %d entries but width*height = %d", #pixels, n.width * n.height))
     end
-
-    local cm = sprite.colorMode
-    local palette = sprite.palettes[1]
-    local img = Image(width, height, cm)
-    img:clear()
-    local idx = 1
-    for y = 0, height - 1 do
-      for x = 0, width - 1 do
-        local hex = pixels[idx]
-        if hex then
-          local c = color_util.from_hex(tostring(hex))
-          img:putPixel(x, y, color_util.color_to_pixel(c, cm, palette))
-        end
-        idx = idx + 1
+    img = base.new_image(sprite, n.width, n.height)
+    local known = {}
+    for i = 1, #pixels do
+      local hex = pixels[i]
+      local pv = known[hex]
+      if not pv then
+        local c = color_util.parse(hex)
+        if not c then return base.error_invalid_params(string.format("pixel %d: %s is not a color. Use #RRGGBB or #RRGGBBAA", i, base.show(hex))) end
+        pv = color_util.to_pixel(sprite, c, layer)
+        known[hex] = pv
       end
+      img:putPixel((i - 1) % n.width, (i - 1) // n.width, pv)
     end
-
-    app.transaction("Set Image Data", function()
-      local cel = layer:cel(frame.frameNumber)
-      if cel then sprite:deleteCel(cel) end
-      sprite:newCel(layer, frame, img, Point(0, 0))
-    end)
-
-    return base.success({ width = width, height = height })
-  end
-
-  local data, err2 = base.require_string(params, "data")
-  if err2 then return err2 end
-
-  if format == "base64_png" then
-    local b64 = _G.MCP_BASE64
-    local decoded = b64.decode(data)
-    local tmp = app.fs.tempPath .. app.fs.pathSeparator .. "mcp_tmp.png"
-    local f = io.open(tmp, "wb")
-    if not f then return base.error(-32603, "Failed to write temp file") end
-    f:write(decoded)
-    f:close()
-
-    local img = Image { fromFile = tmp }
-    os.remove(tmp)
-
-    if not img then return base.error(-32603, "Failed to load image data") end
-
-    app.transaction("Set Image Data", function()
-      local cel = layer:cel(frame.frameNumber)
-      if cel then
-        sprite:deleteCel(cel)
-      end
-      sprite:newCel(layer, frame, img, Point(0, 0))
-    end)
-
-    return base.success({ width = img.width, height = img.height })
+  elseif format == "base64_png" then
+    local data, err4 = base.require_string(params, "data")
+    if err4 then return err4 end
+    local rgb, err5 = base.rgb_from_png(_G.MCP_BASE64.decode(data))
+    if err5 then return err5 end
+    img = base.from_rgb(sprite, rgb, layer)
   else
     return base.error_invalid_params("Unknown format: " .. tostring(format) .. ". Use base64_png or hex_array.")
   end
+
+  app.transaction("Set Image Data", function()
+    local cel = layer:cel(frame.frameNumber)
+    local linked = cel and #base.linked_cels(cel) > 1
+    if linked then
+      -- Only this frame was asked for: it gets a picture of its own.
+      local opacity, z, color, data = cel.opacity, cel.zIndex, cel.color, cel.data
+      local own = {}
+      pcall(function() for k, v in pairs(cel.properties) do own[k] = v end end) -- older versions have none
+      cel = sprite:newCel(layer, frame, img, Point(at.offset_x, at.offset_y))
+      if not layer.isBackground then cel.opacity = opacity end
+      if z and z ~= 0 then cel.zIndex = z end
+      if color.alpha > 0 then cel.color = color end
+      if data ~= "" then cel.data = data end
+      if next(own) ~= nil then cel.properties = own end
+    elseif cel and not layer.isBackground then
+      cel.image = img
+      cel.position = Point(at.offset_x, at.offset_y)
+    else
+      sprite:newCel(layer, frame, img, Point(at.offset_x, at.offset_y))
+    end
+  end)
+
+  return base.success({ width = img.width, height = img.height, offset_x = at.offset_x, offset_y = at.offset_y })
 end
 
 function drawing_cmds.draw_line(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local x1, e1 = base.require_number(params, "x1")
+  local n, e1 = base.ints(params, {
+    { "x1", coord = true }, { "y1", coord = true }, { "x2", coord = true }, { "y2", coord = true }, { "brush_size", { min = 1, max = 64, default = 1 } },
+  })
   if e1 then return e1 end
-  local y1, e2 = base.require_number(params, "y1")
+  local color, e2 = base.color(params, "color")
   if e2 then return e2 end
-  local x2, e3 = base.require_number(params, "x2")
+  local layer, e3 = base.get_target_layer(sprite, params)
   if e3 then return e3 end
-  local y2, e4 = base.require_number(params, "y2")
+  local frame, e4 = base.get_target_frame(sprite, params)
   if e4 then return e4 end
-  local color_hex, e5 = base.require_string(params, "color")
+
+  local pad = n.brush_size // 2
+  local x, y = math.min(n.x1, n.x2), math.min(n.y1, n.y2)
+  local area = Rectangle(x - pad, y - pad, math.abs(n.x2 - n.x1) + 1 + 2 * pad, math.abs(n.y2 - n.y1) + 1 + 2 * pad)
+  local extra, e5 = base.use_tool(sprite, layer, frame, "Draw Line", area, color, {
+    tool = "line",
+    brush = Brush(n.brush_size),
+    points = { Point(n.x1, n.y1), Point(n.x2, n.y2) },
+  })
   if e5 then return e5 end
 
-  local brush_size = base.optional_number(params, "brush_size", 1)
-  local layer, e6 = base.get_target_layer(sprite, params)
-  if e6 then return e6 end
-  local frame, e7 = base.get_target_frame(sprite, params)
-  if e7 then return e7 end
-
-  local color = color_util.from_hex(color_hex)
-
-  app.transaction("Draw Line", function()
-    local cel = layer:cel(frame.frameNumber)
-    app.useTool {
-      tool = "line",
-      color = color,
-      brush = Brush(brush_size),
-      points = { Point(x1, y1), Point(x2, y2) },
-      cel = cel,
-      layer = layer,
-      frame = frame,
-    }
-  end)
-
-  return base.success({ x1 = x1, y1 = y1, x2 = x2, y2 = y2 })
+  return base.success(base.merge({ x1 = n.x1, y1 = n.y1, x2 = n.x2, y2 = n.y2 }, extra))
 end
 
 function drawing_cmds.draw_rect(params)
-  local sprite, err = base.get_sprite()
-  if err then return err end
-
-  local x, e1 = base.require_number(params, "x")
-  if e1 then return e1 end
-  local y, e2 = base.require_number(params, "y")
-  if e2 then return e2 end
-  local w, e3 = base.require_number(params, "width")
-  if e3 then return e3 end
-  local h, e4 = base.require_number(params, "height")
-  if e4 then return e4 end
-  local color_hex, e5 = base.require_string(params, "color")
-  if e5 then return e5 end
-
-  local filled = base.optional_bool(params, "filled", true)
-  local brush_size = base.optional_number(params, "brush_size", 1)
-  local layer, e6 = base.get_target_layer(sprite, params)
-  if e6 then return e6 end
-  local frame, e7 = base.get_target_frame(sprite, params)
-  if e7 then return e7 end
-
-  local color = color_util.from_hex(color_hex)
-  local tool = filled and "filled_rectangle" or "rectangle"
-
-  app.transaction("Draw Rectangle", function()
-    app.useTool {
-      tool = tool,
-      color = color,
-      brush = Brush(brush_size),
-      points = { Point(x, y), Point(x + w - 1, y + h - 1) },
-      layer = layer,
-      frame = frame,
-    }
-  end)
-
-  return base.success({ x = x, y = y, width = w, height = h, filled = filled })
+  return base.draw_shape(params, "rectangle", "Draw Rectangle")
 end
 
 function drawing_cmds.draw_ellipse(params)
-  local sprite, err = base.get_sprite()
-  if err then return err end
-
-  local x, e1 = base.require_number(params, "x")
-  if e1 then return e1 end
-  local y, e2 = base.require_number(params, "y")
-  if e2 then return e2 end
-  local w, e3 = base.require_number(params, "width")
-  if e3 then return e3 end
-  local h, e4 = base.require_number(params, "height")
-  if e4 then return e4 end
-  local color_hex, e5 = base.require_string(params, "color")
-  if e5 then return e5 end
-
-  local filled = base.optional_bool(params, "filled", true)
-  local brush_size = base.optional_number(params, "brush_size", 1)
-  local layer, e6 = base.get_target_layer(sprite, params)
-  if e6 then return e6 end
-  local frame, e7 = base.get_target_frame(sprite, params)
-  if e7 then return e7 end
-
-  local color = color_util.from_hex(color_hex)
-  local tool = filled and "filled_ellipse" or "ellipse"
-
-  app.transaction("Draw Ellipse", function()
-    app.useTool {
-      tool = tool,
-      color = color,
-      brush = Brush(brush_size),
-      points = { Point(x, y), Point(x + w - 1, y + h - 1) },
-      layer = layer,
-      frame = frame,
-    }
-  end)
-
-  return base.success({ x = x, y = y, width = w, height = h, filled = filled })
+  return base.draw_shape(params, "ellipse", "Draw Ellipse")
 end
 
 function drawing_cmds.flood_fill(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local x, e1 = base.require_number(params, "x")
+  local n, e1 = base.ints(params, { { "x", coord = true }, { "y", coord = true }, { "tolerance", { min = 0, max = 255, default = 0 } } })
   if e1 then return e1 end
-  local y, e2 = base.require_number(params, "y")
+  local color, e2 = base.color(params, "color")
   if e2 then return e2 end
-  local color_hex, e3 = base.require_string(params, "color")
-  if e3 then return e3 end
-
-  local tolerance = base.optional_number(params, "tolerance", 0)
   local contiguous = base.optional_bool(params, "contiguous", true)
-  local layer, e4 = base.get_target_layer(sprite, params)
+  local layer, e3 = base.get_target_layer(sprite, params)
+  if e3 then return e3 end
+  local frame, e4 = base.get_target_frame(sprite, params)
   if e4 then return e4 end
-  local frame, e5 = base.get_target_frame(sprite, params)
+  if not geometry.in_bounds(n.x, n.y, sprite) then return base.error_outside(sprite, n.x, n.y) end
+
+  local extra, e5 = base.use_tool(sprite, layer, frame, "Flood Fill", Rectangle(n.x, n.y, 1, 1), color, {
+    tool = "paint_bucket",
+    points = { Point(n.x, n.y) },
+    tolerance = n.tolerance,
+    contiguous = contiguous,
+  })
   if e5 then return e5 end
 
-  local color = color_util.from_hex(color_hex)
-
-  app.transaction("Flood Fill", function()
-    app.useTool {
-      tool = "paint_bucket",
-      color = color,
-      points = { Point(x, y) },
-      layer = layer,
-      frame = frame,
-      tolerance = tolerance,
-      contiguous = contiguous,
-    }
-  end)
-
-  return base.success({ x = x, y = y, color = color_hex })
+  return base.success(base.merge({ x = n.x, y = n.y, color = params.color }, extra))
 end
 
 function drawing_cmds.draw_brush_stroke(params)
@@ -1954,180 +3025,194 @@ function drawing_cmds.draw_brush_stroke(params)
     return base.error_invalid_params("Missing required parameter: points (array of {x,y})")
   end
 
-  local color_hex, e1 = base.require_string(params, "color")
+  local color, e1 = base.color(params, "color")
   if e1 then return e1 end
-
-  local brush_size = base.optional_number(params, "brush_size", 1)
-  local brush_type = base.optional_string(params, "brush_type", "circle")
-  local layer, e2 = base.get_target_layer(sprite, params)
+  local brush_size, e2 = base.int(params, "brush_size", { min = 1, max = 64, default = 1 })
   if e2 then return e2 end
-  local frame, e3 = base.get_target_frame(sprite, params)
+  local brush_type = base.optional_string(params, "brush_type", "circle")
+  local layer, e3 = base.get_target_layer(sprite, params)
   if e3 then return e3 end
+  local frame, e4 = base.get_target_frame(sprite, params)
+  if e4 then return e4 end
 
-  local color = color_util.from_hex(color_hex)
   local points = {}
+  local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
   for i = 1, #points_data do
-    local p = points_data[i]
-    points[#points + 1] = Point(p.x, p.y)
+    local p, e = base.ints(points_data[i], { { "x", coord = true }, { "y", coord = true } })
+    if e then return base.error_invalid_params(string.format("point %d: %s", i, e.error.message)) end
+    points[i] = Point(p.x, p.y)
+    minx, miny, maxx, maxy = math.min(minx, p.x), math.min(miny, p.y), math.max(maxx, p.x), math.max(maxy, p.y)
   end
 
-  local brush
-  if brush_type == "square" then
-    brush = Brush { type = BrushType.SQUARE, size = brush_size }
-  elseif brush_type == "line" then
-    brush = Brush { type = BrushType.LINE, size = brush_size }
-  else
-    brush = Brush { type = BrushType.CIRCLE, size = brush_size }
-  end
+  local types = { square = BrushType.SQUARE, line = BrushType.LINE, circle = BrushType.CIRCLE }
+  local pad = brush_size // 2
+  local area = Rectangle(minx - pad, miny - pad, maxx - minx + 1 + 2 * pad, maxy - miny + 1 + 2 * pad)
+  local extra, e5 = base.use_tool(sprite, layer, frame, "Draw Brush Stroke", area, color, {
+    tool = "pencil",
+    brush = Brush { type = types[brush_type] or BrushType.CIRCLE, size = brush_size },
+    points = points,
+  })
+  if e5 then return e5 end
 
-  app.transaction("Draw Brush Stroke", function()
-    app.useTool {
-      tool = "pencil",
-      color = color,
-      brush = brush,
-      points = points,
-      layer = layer,
-      frame = frame,
-    }
-  end)
-
-  return base.success({ points = #points, brush_size = brush_size })
+  return base.success(base.merge({ points = #points, brush_size = brush_size }, extra))
 end
 
 function drawing_cmds.clear_image(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local color_hex = base.optional_string(params, "color", nil)
-  local layer, e1 = base.get_target_layer(sprite, params)
+  local color, e1 = base.color(params, "color", true)
   if e1 then return e1 end
-  local frame, e2 = base.get_target_frame(sprite, params)
+  local layer, frame, e2 = base.pixel_target(sprite, params)
   if e2 then return e2 end
+  -- The background layer has no transparent pixels; Aseprite clears it with the
+  -- background color.
+  if not color and layer.isBackground then color = app.bgColor end
 
   local sel = sprite.selection
-  local use_sel = sel ~= nil and not sel.isEmpty
+  local use_sel = not sel.isEmpty
+  local pv = color and color_util.to_pixel(sprite, color, layer) or color_util.to_pixel(sprite, Color { r = 0, g = 0, b = 0, a = 0 }, layer)
+  local area = color and (use_sel and sel.bounds or Rectangle(0, 0, sprite.width, sprite.height)) or nil
 
-  app.transaction("Clear Image", function()
-    local cel = layer:cel(frame.frameNumber)
-    if color_hex then
-      -- Fill with a colour: cover the whole canvas, not just the (possibly
-      -- partial) existing cel rectangle.
-      local color = color_util.from_hex(color_hex)
-      local pv = color_util.color_to_pixel(color, sprite.colorMode, sprite.palettes[1])
-      if not cel then
-        local img = Image(sprite.spec)
-        img:clear(pv)
-        cel = sprite:newCel(layer, frame, img, Point(0, 0))
-      else
-        grow_cel_to_include(sprite, cel, 0, 0, sprite.width, sprite.height)
-        cel.image:clear(pv)
-      end
-      -- If a selection is active, keep only the pixels inside it.
-      if use_sel then
-        local img = cel.image
-        for y = 0, img.height - 1 do
-          for x = 0, img.width - 1 do
-            if not sel:contains(x + cel.position.x, y + cel.position.y) then
-              img:putPixel(x, y, 0)
-            end
-          end
-        end
-      end
-    elseif cel then
-      if use_sel then
-        local img = cel.image
-        for y = 0, img.height - 1 do
-          for x = 0, img.width - 1 do
-            if sel:contains(x + cel.position.x, y + cel.position.y) then
-              img:putPixel(x, y, 0)
-            end
-          end
-        end
-      else
-        cel.image:clear()
+  base.edit_cel(sprite, layer, frame.frameNumber, area, "Clear Image", function(img, ox, oy)
+    if not use_sel then img:clear(pv) return end
+    for y = 0, img.height - 1 do
+      for x = 0, img.width - 1 do
+        if sel:contains(x + ox, y + oy) then img:putPixel(x, y, pv) end
       end
     end
   end)
 
-  return base.success({ cleared = true })
+  return base.success({
+    cleared = true,
+    only_selection = use_sel or nil,
+    drawn_color = params.color and color_util.drawn_as(sprite, color, layer) or nil,
+  })
 end
 
 function drawing_cmds.replace_color(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local from_hex, e1 = base.require_string(params, "from_color")
+  local from_color, e1 = base.color(params, "from_color")
   if e1 then return e1 end
-  local to_hex, e2 = base.require_string(params, "to_color")
+  local to_color, e2 = base.color(params, "to_color")
   if e2 then return e2 end
-
+  local tolerance, e3 = base.int(params, "tolerance", { min = 0, max = 255, default = 0 })
+  if e3 then return e3 end
   local scope = base.optional_string(params, "scope", "cel")
-  local tolerance = base.optional_number(params, "tolerance", 0)
 
-  local from_color = color_util.from_hex(from_hex)
-  local to_color = color_util.from_hex(to_hex)
-  local palette = sprite.palettes[1]
-  local cm = sprite.colorMode
-  local from_pv = color_util.color_to_pixel(from_color, cm, palette)
-  local to_pv = color_util.color_to_pixel(to_color, cm, palette)
+  local cels, skipped = {}, 0
+  if scope == "sprite" then
+    for _, layer in ipairs(base.all_layers(sprite)) do
+      if layer.isTilemap then skipped = skipped + 1
+      elseif not layer.isGroup then
+        for _, cel in ipairs(base.unique_cels(layer)) do cels[#cels + 1] = cel end
+      end
+    end
+  else
+    local e4 = base.check_pixel_layer(app.layer)
+    if e4 then return e4 end
+    if scope == "layer" then cels = base.unique_cels(app.layer)
+    elseif app.cel then cels = { app.cel } end
+  end
 
-  local replaced = 0
+  if sprite.colorMode == ColorMode.GRAYSCALE then
+    from_color = color_util.of_pixel(sprite, color_util.to_pixel(sprite, from_color))
+  end
+  local function matches(c)
+    if tolerance == 0 then
+      return c.red == from_color.red and c.green == from_color.green and c.blue == from_color.blue and c.alpha == from_color.alpha
+        or (c.alpha == 0 and from_color.alpha == 0)
+    end
+    if (c.alpha == 0) ~= (from_color.alpha == 0) then return false end
+    return c.alpha == 0 or (math.abs(c.red - from_color.red) <= tolerance and math.abs(c.green - from_color.green) <= tolerance
+      and math.abs(c.blue - from_color.blue) <= tolerance)
+  end
+
+  local replaced, drawn, drawn_list = 0, {}, {}
   -- Honour an active selection: only replace pixels inside it.
   local sel = sprite.selection
-  local use_sel = sel ~= nil and not sel.isEmpty
+  local use_sel = not sel.isEmpty
 
-  app.transaction("Replace Color", function()
-    local function replace_in_image(img, ox, oy)
-      for y = 0, img.height - 1 do
-        for x = 0, img.width - 1 do
-          if (not use_sel) or sel:contains(x + ox, y + oy) then
-            local pv = img:getPixel(x, y)
-            if tolerance == 0 then
-              if pv == from_pv then
-                img:putPixel(x, y, to_pv)
-                replaced = replaced + 1
-              end
-            else
-              local c = color_util.pixel_to_color(pv, cm, palette)
-              local dr = math.abs(c.red - from_color.red)
-              local dg = math.abs(c.green - from_color.green)
-              local db = math.abs(c.blue - from_color.blue)
-              if dr <= tolerance and dg <= tolerance and db <= tolerance then
-                img:putPixel(x, y, to_pv)
-                replaced = replaced + 1
+  if sprite.colorMode == ColorMode.INDEXED and #sprite.palettes > 1 then
+    -- Linked cels are one picture, but each frame shows it with its palette.
+    for _, first in ipairs(cels) do
+      local layer, pos, used, at = first.layer, first.position, {}, nil
+      for _, cel in ipairs(base.linked_cels(first)) do
+        if cel.frameNumber ~= first.frameNumber then
+          if not at then
+            at = color_util.to_pixel(sprite, to_color, layer, first.frameNumber)
+            for px in first.image:pixels() do
+              local v = px()
+              if used[v] == nil and (not use_sel or sel:contains(px.x + pos.x, px.y + pos.y)) then
+                used[v] = matches(color_util.of_pixel(sprite, v, layer, first.frameNumber))
               end
             end
+          end
+          if scope == "cel" then
+            local here = false
+            for _, hit in pairs(used) do here = here or hit end
+            if not here then break end -- nothing will be drawn
+          end
+          local same_target, any = color_util.to_pixel(sprite, to_color, layer, cel.frameNumber) == at, false
+          for v, hit in pairs(used) do
+            any = any or hit
+            if matches(color_util.of_pixel(sprite, v, layer, cel.frameNumber)) ~= hit then any, same_target = true, false break end
+          end
+          if any and not same_target then
+            return base.error_invalid_params(string.format(
+              "Nothing was replaced: frames %d and %d of '%s' are linked to one picture but have different palettes, so the color is not the same pixels in both. Unlink the cels in Aseprite first",
+              first.frameNumber, cel.frameNumber, layer.name))
           end
         end
       end
     end
+  end
 
-    if scope == "sprite" then
-      for _, layer in ipairs(sprite.layers) do
-        if not layer.isGroup then
-          for _, frame in ipairs(sprite.frames) do
-            local cel = layer:cel(frame.frameNumber)
-            if cel then replace_in_image(cel.image, cel.position.x, cel.position.y) end
+  app.transaction("Replace Color", function()
+    for _, cel in ipairs(cels) do
+      local layer = cel.layer
+      local to_pv = color_util.to_pixel(sprite, to_color, layer, cel.frameNumber)
+      local known = {}
+      base.edit_cel(sprite, layer, cel.frameNumber, nil, "Replace Color", function(img, ox, oy)
+        local here = 0
+        for y = 0, img.height - 1 do
+          for x = 0, img.width - 1 do
+            local pv = img:getPixel(x, y)
+            local hit = known[pv]
+            if hit == nil then
+              hit = matches(color_util.of_pixel(sprite, pv, layer, cel.frameNumber))
+              known[pv] = hit
+            end
+            if hit and (not use_sel or sel:contains(x + ox, y + oy)) then
+              img:putPixel(x, y, to_pv)
+              here = here + 1
+            end
           end
         end
-      end
-    elseif scope == "layer" then
-      local layer = app.layer
-      for _, frame in ipairs(sprite.frames) do
-        local cel = layer:cel(frame.frameNumber)
-        if cel then replace_in_image(cel.image, cel.position.x, cel.position.y) end
-      end
-    else
-      local cel = app.cel
-      if cel then replace_in_image(cel.image, cel.position.x, cel.position.y) end
+        replaced = replaced + here
+        if here > 0 then
+          -- Frames with their own palette can end up with different colors.
+          local got = color_util.drawn_as(sprite, to_color, layer, cel.frameNumber)
+          if got and not drawn[got] then
+            drawn[got] = true
+            drawn_list[#drawn_list + 1] = got
+          end
+        end
+        return here > 0
+      end)
     end
   end)
 
   return base.success({
-    from_color = from_hex,
-    to_color = to_hex,
+    from_color = params.from_color,
+    to_color = params.to_color,
     pixels_replaced = replaced,
     scope = scope,
+    drawn_color = #drawn_list > 0 and table.concat(drawn_list, ", ") or nil,
+    only_selection = use_sel or nil,
+    tilemap_layers_skipped = skipped > 0 and skipped or nil,
   })
 end
 
@@ -2135,78 +3220,53 @@ function drawing_cmds.outline(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local color_hex, e1 = base.require_string(params, "color")
+  local color, e1 = base.color(params, "color")
   if e1 then return e1 end
-
   local outside = base.optional_bool(params, "outside", true)
-  local layer, e2 = base.get_target_layer(sprite, params)
+  local layer, frame, e2 = base.pixel_target(sprite, params)
   if e2 then return e2 end
-  local frame, e3 = base.get_target_frame(sprite, params)
-  if e3 then return e3 end
 
   local cel = layer:cel(frame.frameNumber)
   if not cel then
     return base.error(-32001, "No cel content to outline")
   end
 
-  local color = color_util.from_hex(color_hex)
-  local palette = sprite.palettes[1]
-  local cm = sprite.colorMode
-  local outline_pv = color_util.color_to_pixel(color, cm, palette)
+  local src, sx, sy = cel.image:clone(), cel.position.x, cel.position.y
+  local w, h = src.width, src.height
+  local known = {}
+  local function solid(x, y)
+    x, y = x - sx, y - sy
+    if x < 0 or y < 0 or x >= w or y >= h then return false end
+    local pv = src:getPixel(x, y)
+    local s = known[pv]
+    if s == nil then s = color_util.of_pixel(sprite, pv, layer).alpha > 0; known[pv] = s end
+    return s
+  end
+  local outline_pv = color_util.to_pixel(sprite, color, layer)
+  local drawn, any = 0, false
 
-  local img = cel.image
-  local w, h = img.width, img.height
-  local src = img:clone()
-
-  app.transaction("Outline", function()
-    local dirs = { {-1,0}, {1,0}, {0,-1}, {0,1} }
-    if outside then
-      for y = 0, h - 1 do
-        for x = 0, w - 1 do
-          local pv = src:getPixel(x, y)
-          local c = color_util.pixel_to_color(pv, cm, palette)
-          if c.alpha == 0 then
-            for _, d in ipairs(dirs) do
-              local nx, ny = x + d[1], y + d[2]
-              if nx >= 0 and ny >= 0 and nx < w and ny < h then
-                local npv = src:getPixel(nx, ny)
-                local nc = color_util.pixel_to_color(npv, cm, palette)
-                if nc.alpha > 0 then
-                  img:putPixel(x, y, outline_pv)
-                  break
-                end
-              end
-            end
-          end
-        end
-      end
-    else
-      for y = 0, h - 1 do
-        for x = 0, w - 1 do
-          local pv = src:getPixel(x, y)
-          local c = color_util.pixel_to_color(pv, cm, palette)
-          if c.alpha > 0 then
-            for _, d in ipairs(dirs) do
-              local nx, ny = x + d[1], y + d[2]
-              if nx < 0 or ny < 0 or nx >= w or ny >= h then
-                img:putPixel(x, y, outline_pv)
-                break
-              else
-                local npv = src:getPixel(nx, ny)
-                local nc = color_util.pixel_to_color(npv, cm, palette)
-                if nc.alpha == 0 then
-                  img:putPixel(x, y, outline_pv)
-                  break
-                end
-              end
-            end
-          end
-        end
+  -- One pixel more on every side: the cel may be only as large as its content.
+  local area = outside and Rectangle(sx - 1, sy - 1, w + 2, h + 2) or nil
+  base.edit_cel(sprite, layer, frame.frameNumber, area, "Outline", function(img, ox, oy)
+    for y = oy, oy + img.height - 1 do
+      for x = ox, ox + img.width - 1 do
+        local here = solid(x, y)
+        any = any or here
+        local hit
+        if outside then hit = not here and (solid(x - 1, y) or solid(x + 1, y) or solid(x, y - 1) or solid(x, y + 1))
+        else hit = here and not (solid(x - 1, y) and solid(x + 1, y) and solid(x, y - 1) and solid(x, y + 1)) end
+        if hit then img:putPixel(x - ox, y - oy, outline_pv); drawn = drawn + 1 end
       end
     end
+    return drawn > 0
   end)
+  if not any then return base.error(-32001, "No cel content to outline: every pixel is transparent") end
 
-  return base.success({ color = color_hex, outside = outside })
+  return base.success({
+    color = params.color, outside = outside, pixels_drawn = drawn,
+    drawn_color = color_util.drawn_as(sprite, color, layer),
+    note = drawn == 0 and "Nothing was drawn: the content reaches the edge of the canvas on every side" or nil,
+  })
 end
 
 ----------------------------------------------------------------------
@@ -2233,70 +3293,64 @@ local function apply_selection(sprite, new_sel, mode)
   end
 end
 
+function base.select_area(sprite, params)
+  local n, err = base.ints(params, { { "x", coord = true }, { "y", coord = true }, { "width", { min = 1, max = 65535 } }, { "height", { min = 1, max = 65535 } } })
+  if err then return nil, err end
+  if n.x >= sprite.width or n.y >= sprite.height or n.x + n.width <= 0 or n.y + n.height <= 0 then
+    return nil, base.error_invalid_params(string.format("This area is completely outside the canvas (%dx%d)", sprite.width, sprite.height))
+  end
+  return Rectangle(n.x, n.y, n.width, n.height), nil
+end
+
+-- always_bounds: select_rect and select_ellipse have always sent bounds, also
+-- for an empty result.
+function base.selection_answer(sprite, always_bounds)
+  local sel = sprite.selection
+  local b = sel.bounds
+  if sel.isEmpty then b = Rectangle(0, 0, 0, 0) end
+  return base.success({
+    is_empty = sel.isEmpty,
+    bounds = (always_bounds or not sel.isEmpty) and { x = b.x, y = b.y, width = b.width, height = b.height } or nil,
+  })
+end
+
 function selection_cmds.select_rect(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local x, e1 = base.require_number(params, "x")
+  local area, e1 = base.select_area(sprite, params)
   if e1 then return e1 end
-  local y, e2 = base.require_number(params, "y")
-  if e2 then return e2 end
-  local w, e3 = base.require_number(params, "width")
-  if e3 then return e3 end
-  local h, e4 = base.require_number(params, "height")
-  if e4 then return e4 end
-
-  local mode = base.optional_string(params, "mode", "replace")
-  apply_selection(sprite, Selection(Rectangle(x, y, w, h)), mode)
-
-  local sel = sprite.selection
-  return base.success({
-    bounds = { x = sel.bounds.x, y = sel.bounds.y,
-               width = sel.bounds.width, height = sel.bounds.height },
-  })
+  apply_selection(sprite, Selection(geometry.clamp_rect(area, sprite)), base.optional_string(params, "mode", "replace"))
+  return base.selection_answer(sprite, true)
 end
 
 function selection_cmds.select_ellipse(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local x, e1 = base.require_number(params, "x")
+  local area, e1 = base.select_area(sprite, params)
   if e1 then return e1 end
-  local y, e2 = base.require_number(params, "y")
-  if e2 then return e2 end
-  local w, e3 = base.require_number(params, "width")
-  if e3 then return e3 end
-  local h, e4 = base.require_number(params, "height")
-  if e4 then return e4 end
-
-  local mode = base.optional_string(params, "mode", "replace")
+  local x, y, w, h = area.x, area.y, area.width, area.height
 
   -- Aseprite has no `SelectEllipse` command; build the selection from per-row
   -- spans of the ellipse inscribed in the given bounds.
   local ell = Selection()
   local rx, ry = w / 2.0, h / 2.0
   local cx, cy = x + rx, y + ry
-  if rx > 0 and ry > 0 then
-    for row = 0, h - 1 do
-      local py = (y + row + 0.5) - cy
-      local t = 1.0 - (py * py) / (ry * ry)
-      if t > 0 then
-        local dx = rx * math.sqrt(t)
-        local x0 = math.ceil(cx - dx - 0.5)
-        local x1 = math.floor(cx + dx - 0.5)
-        if x1 >= x0 then
-          ell:add(Selection(Rectangle(x0, y + row, x1 - x0 + 1, 1)))
-        end
+  for row = math.max(0, -y), math.min(h, sprite.height - y) - 1 do
+    local py = (y + row + 0.5) - cy
+    local t = 1.0 - (py * py) / (ry * ry)
+    if t > 0 then
+      local dx = rx * math.sqrt(t)
+      local x0 = math.max(0, math.ceil(cx - dx - 0.5))
+      local x1 = math.min(sprite.width - 1, math.floor(cx + dx - 0.5))
+      if x1 >= x0 then
+        ell:add(Selection(Rectangle(x0, y + row, x1 - x0 + 1, 1)))
       end
     end
   end
-  apply_selection(sprite, ell, mode)
-
-  local sel = sprite.selection
-  return base.success({
-    bounds = { x = sel.bounds.x, y = sel.bounds.y,
-               width = sel.bounds.width, height = sel.bounds.height },
-  })
+  apply_selection(sprite, ell, base.optional_string(params, "mode", "replace"))
+  return base.selection_answer(sprite, true)
 end
 
 function selection_cmds.select_all(params)
@@ -2323,62 +3377,70 @@ function selection_cmds.select_by_color(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local color_hex, e1 = base.require_string(params, "color")
+  local color, e1 = base.color(params, "color")
   if e1 then return e1 end
-
-  local tolerance = base.optional_number(params, "tolerance", 0)
+  local tolerance, e2 = base.int(params, "tolerance", { min = 0, max = 255, default = 0 })
+  if e2 then return e2 end
   local mode = base.optional_string(params, "mode", "replace")
-  local color = color_util.from_hex(color_hex)
 
   -- MaskByColor replaces the selection; capture the prior one so we can honour
   -- add/subtract/intersect modes.
   local prior = Selection()
   prior:add(sprite.selection)
 
-  app.fgColor = color
-  app.command.MaskByColor {
-    ui = false,
-    tolerance = tolerance,
-  }
+  local layer = app.layer
+  local e3 = base.check_pixel_layer(layer)
+  if e3 then return e3 end
+  local none = not app.cel or (tolerance == 0 and sprite.colorMode ~= ColorMode.INDEXED and color_util.drawn_as(sprite, color, layer) ~= nil)
+  -- In an indexed sprite the command takes the nearest palette entry, however
+  -- far away that is, so the pixels are compared here.
+  local by_hand = not none and sprite.colorMode == ColorMode.INDEXED
 
-  if mode == "add" or mode == "subtract" or mode == "intersect" then
-    local produced = Selection()
-    produced:add(sprite.selection)
-    local result = Selection()
-    result:add(prior)
-    if mode == "add" then
-      result:add(produced)
-    elseif mode == "subtract" then
-      result:subtract(produced)
-    else
-      result:intersect(produced)
+  app.transaction("Select by Color", function()
+    sprite.selection:deselect()
+    if by_hand then
+      local img, pos, found, known = app.cel.image, app.cel.position, Selection(), {}
+      local function near(v)
+        if known[v] == nil then
+          local c = color_util.of_pixel(sprite, v, layer)
+          known[v] = color.alpha == 0 and c.alpha == 0 or color.alpha > 0 and c.alpha > 0 and math.abs(c.red - color.red) <= tolerance and math.abs(c.green - color.green) <= tolerance
+            and math.abs(c.blue - color.blue) <= tolerance and math.abs(c.alpha - color.alpha) <= tolerance
+        end
+        return known[v]
+      end
+      for y = math.max(0, -pos.y), math.min(img.height, sprite.height - pos.y) - 1 do
+        local from
+        local x1, x2 = math.max(0, -pos.x), math.min(img.width, sprite.width - pos.x)
+        for x = x1, x2 do
+          local hit = x < x2 and near(img:getPixel(x, y))
+          if hit and not from then from = x
+          elseif not hit and from then
+            found:add(Rectangle(from + pos.x, y + pos.y, x - from, 1))
+            from = nil
+          end
+        end
+      end
+      sprite.selection = found
+    elseif not none then
+      -- The color goes in as a parameter: without a UI the command would not
+      -- look at app.fgColor, and the user's foreground color stays as it is.
+      app.command.MaskByColor { ui = false, color = base.tool_color(sprite, color, layer), tolerance = tolerance }
     end
-    sprite.selection = result
-  end
+    if mode == "add" or mode == "subtract" or mode == "intersect" then
+      local produced = Selection()
+      produced:add(sprite.selection)
+      sprite.selection = prior
+      apply_selection(sprite, produced, mode)
+    end
+  end)
 
-  local sel = sprite.selection
-  return base.success({
-    is_empty = sel.isEmpty,
-    bounds = not sel.isEmpty and {
-      x = sel.bounds.x, y = sel.bounds.y,
-      width = sel.bounds.width, height = sel.bounds.height,
-    } or nil,
-  })
+  return base.selection_answer(sprite)
 end
 
 function selection_cmds.get_selection(params)
   local sprite, err = base.get_sprite()
   if err then return err end
-
-  local sel = sprite.selection
-
-  return base.success({
-    is_empty = sel.isEmpty,
-    bounds = not sel.isEmpty and {
-      x = sel.bounds.x, y = sel.bounds.y,
-      width = sel.bounds.width, height = sel.bounds.height,
-    } or nil,
-  })
+  return base.selection_answer(sprite)
 end
 
 function selection_cmds.invert_selection(params)
@@ -2386,15 +3448,7 @@ function selection_cmds.invert_selection(params)
   if err then return err end
 
   app.command.InvertMask()
-
-  local sel = sprite.selection
-  return base.success({
-    is_empty = sel.isEmpty,
-    bounds = not sel.isEmpty and {
-      x = sel.bounds.x, y = sel.bounds.y,
-      width = sel.bounds.width, height = sel.bounds.height,
-    } or nil,
-  })
+  return base.selection_answer(sprite)
 end
 
 ----------------------------------------------------------------------
@@ -2407,7 +3461,8 @@ function palette_cmds.get_palette(params)
   if err then return err end
 
   local palette = sprite.palettes[1]
-  local max_colors = base.optional_number(params, "max_colors", #palette)
+  local max_colors, e1 = base.int(params, "max_colors", { min = 1, default = #palette })
+  if e1 then return e1 end
   local count = math.min(max_colors, #palette)
 
   local colors = {}
@@ -2427,23 +3482,17 @@ function palette_cmds.set_palette_color(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local index, e1 = base.require_number(params, "index")
+  local palette = sprite.palettes[1]
+  local index, e1 = base.int(params, "index", { min = 0, max = #palette - 1 })
   if e1 then return e1 end
-  local color_hex, e2 = base.require_string(params, "color")
+  local color, e2 = base.color(params, "color")
   if e2 then return e2 end
 
-  local palette = sprite.palettes[1]
-  if index < 0 or index >= #palette then
-    return base.error_invalid_params(
-      string.format("Index %d out of range (0-%d)", index, #palette - 1))
-  end
-
-  local color = color_util.from_hex(color_hex)
   app.transaction("Set Palette Color", function()
     palette:setColor(index, color)
   end)
 
-  return base.success({ index = index, color = color_hex })
+  return base.success({ index = index, color = params.color })
 end
 
 function palette_cmds.set_palette(params)
@@ -2454,49 +3503,59 @@ function palette_cmds.set_palette(params)
   if not base.is_array(colors) or #colors < 1 then
     return base.error_invalid_params("Missing required parameter: colors (array of hex strings)")
   end
-
-  app.transaction("Set Palette", function()
-    local palette = sprite.palettes[1]
-    palette:resize(#colors)
-    for i = 1, #colors do
-      local hex = colors[i]
-      palette:setColor(i - 1, color_util.from_hex(hex))
+  if #colors > 256 then
+    return base.error_invalid_params(string.format("A palette holds at most 256 colors, got %d", #colors))
+  end
+  local list = {}
+  for i = 1, #colors do
+    list[i] = color_util.parse(colors[i])
+    if not list[i] then
+      return base.error_invalid_params(string.format("colors, entry %d: %s is not a color. Use #RRGGBB or #RRGGBBAA. The palette was not changed", i, base.show(colors[i])))
     end
-  end)
+  end
+  base.set_palette(sprite, list)
 
-  return base.success({ size = #colors })
+  return base.success({ size = #sprite.palettes[1], note = base.index_note(sprite) })
 end
 
 function palette_cmds.add_palette_color(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local color_hex, e1 = base.require_string(params, "color")
+  local color, e1 = base.color(params, "color")
   if e1 then return e1 end
 
   local palette = sprite.palettes[1]
   local new_index = #palette
+  if new_index >= 256 then
+    return base.error_invalid_params("The palette is full: it has 256 colors already")
+  end
 
   app.transaction("Add Palette Color", function()
     palette:resize(new_index + 1)
-    palette:setColor(new_index, color_util.from_hex(color_hex))
+    palette:setColor(new_index, color)
   end)
 
-  return base.success({ index = new_index, color = color_hex, size = #palette })
+  return base.success({ index = new_index, color = params.color, size = #palette })
 end
 
 function palette_cmds.resize_palette(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local size, e1 = base.require_number(params, "size")
+  local size, e1 = base.int(params, "size", { min = 1, max = 256 })
   if e1 then return e1 end
+  local before = #sprite.palettes[1]
 
   app.transaction("Resize Palette", function()
-    sprite.palettes[1]:resize(math.floor(size))
+    sprite.palettes[1]:resize(size)
   end)
 
-  return base.success({ size = #sprite.palettes[1] })
+  return base.success({
+    size = #sprite.palettes[1],
+    note = size < before and sprite.colorMode == ColorMode.INDEXED
+      and string.format("This sprite is indexed: pixels that used the removed colors (index %d and up) have no color now", size) or nil,
+  })
 end
 
 function palette_cmds.load_palette(params)
@@ -2505,9 +3564,10 @@ function palette_cmds.load_palette(params)
 
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
+  if not app.fs.isFile(path) then return base.error(-32001, "File not found: " .. path) end
 
-  local palette = Palette { fromFile = path }
-  if not palette then
+  local ok, palette = pcall(function() return Palette { fromFile = path } end)
+  if not ok or not palette or #palette < 1 then
     return base.error(-32603, "Failed to load palette from: " .. path)
   end
 
@@ -2515,7 +3575,7 @@ function palette_cmds.load_palette(params)
     sprite:setPalette(palette)
   end)
 
-  return base.success({ size = #palette, path = path })
+  return base.success({ size = #sprite.palettes[1], path = path, note = base.index_note(sprite) })
 end
 
 function palette_cmds.save_palette(params)
@@ -2524,28 +3584,38 @@ function palette_cmds.save_palette(params)
 
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
+  local ext = (app.fs.fileExtension(path) or ""):lower()
+  local palette_types = { act = true, col = true, gpl = true, hex = true, pal = true }
+  if not palette_types[ext] and not base.SAVE_TYPES[ext] then
+    return base.error_invalid_params("Nothing was saved: a palette file is .gpl, .pal, .act, .col, .hex, .aseprite or .png, not " .. path)
+  end
+  local check_after, e2 = base.watch_file(path)
+  if e2 then return e2 end
 
-  sprite.palettes[1]:saveAs(path)
+  local ok, msg = pcall(base.without_format_alert, function() sprite.palettes[1]:saveAs(path) end)
+  if not ok then return base.error(-32603, "Nothing was saved: " .. tostring(msg)) end
+  local e3 = base.check_saved(path) or check_after()
+  if e3 then return e3 end
 
   return base.success({ path = path, size = #sprite.palettes[1] })
 end
 
 function palette_cmds.set_fg_color(params)
-  local color_hex, e1 = base.require_string(params, "color")
+  local color, e1 = base.color(params, "color")
   if e1 then return e1 end
 
-  app.fgColor = color_util.from_hex(color_hex)
+  app.fgColor = color
 
-  return base.success({ color = color_hex })
+  return base.success({ color = params.color })
 end
 
 function palette_cmds.set_bg_color(params)
-  local color_hex, e1 = base.require_string(params, "color")
+  local color, e1 = base.color(params, "color")
   if e1 then return e1 end
 
-  app.bgColor = color_util.from_hex(color_hex)
+  app.bgColor = color
 
-  return base.success({ color = color_hex })
+  return base.success({ color = params.color })
 end
 
 -- pick_color: sample the composited sprite (all visible layers) at x,y.
@@ -2632,58 +3702,138 @@ function palette_cmds.pick_color(params)
   })
 end
 
+-- The pixels can only move along when all frames share one palette.
+function base.check_one_palette(sprite)
+  if #sprite.palettes < 2 then return nil end
+  return base.error_invalid_params(string.format(
+    "This indexed sprite has %d palettes (the colors change from frame to frame), so its pixels cannot be moved to new entries. Nothing was changed", #sprite.palettes))
+end
+
 function palette_cmds.generate_palette_from_sprite(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local max_colors = base.optional_number(params, "max_colors", 256)
+  local max_colors, e1 = base.int(params, "max_colors", { min = 1, max = 256, default = 256 })
+  if e1 then return e1 end
 
-  local color_counts = {}
-  local palette = sprite.palettes[1]
-  local cm = sprite.colorMode
-
-  for _, layer in ipairs(sprite.layers) do
-    if not layer.isGroup and layer.isVisible then
-      for _, frame in ipairs(sprite.frames) do
-        local cel = layer:cel(frame.frameNumber)
-        if cel then
-          for y = 0, cel.image.height - 1 do
-            for x = 0, cel.image.width - 1 do
-              local pv = cel.image:getPixel(x, y)
-              local c = color_util.pixel_to_color(pv, cm, palette)
-              if c.alpha > 0 then
-                local hex = color_util.to_hex(c, false)
-                color_counts[hex] = (color_counts[hex] or 0) + 1
-              end
+  -- An indexed sprite keeps its picture: the pixels move to the new palette,
+  -- so every layer counts there, also the hidden ones.
+  local indexed = sprite.colorMode == ColorMode.INDEXED
+  if indexed then
+    local e2 = base.check_one_palette(sprite)
+    if e2 then return e2 end
+    if max_colors < 2 then
+      return base.error_invalid_params("max_colors must be at least 2 for an indexed sprite, because one entry is the transparent one")
+    end
+  end
+  local found, by_hex, of_value, used_tiles, clear_shown = {}, {}, {}, {}, false
+  local function count(layer, img, times)
+    for y = 0, img.height - 1 do
+      for x = 0, img.width - 1 do
+        local pv = img:getPixel(x, y)
+        local key = layer and layer.isBackground and -1 - pv or pv
+        local e = of_value[key]
+        if e == nil and indexed and pv == sprite.transparentColor then
+          -- On a background this entry shows its color. It is kept anyway.
+          if layer and layer.isBackground then clear_shown = true end
+          e = false
+          of_value[key] = e
+        end
+        if e == nil then
+          local c = color_util.of_pixel(sprite, pv, layer)
+          e = false
+          if c.alpha > 0 then
+            local hex = color_util.to_hex(c, indexed)
+            e = by_hex[hex]
+            if not e then
+              e = { hex = hex, count = 0 }
+              by_hex[hex] = e
+              found[#found + 1] = e
             end
           end
+          of_value[key] = e
         end
+        if e then e.count = e.count + times end
       end
     end
   end
-
-  local sorted = {}
-  for hex, count in pairs(color_counts) do
-    sorted[#sorted + 1] = { hex = hex, count = count }
-  end
-  table.sort(sorted, function(a, b) return a.count > b.count end)
-
-  local new_colors = {}
-  for i = 1, math.min(#sorted, max_colors) do
-    new_colors[i] = sorted[i].hex
-  end
-
-  app.transaction("Generate Palette", function()
-    local pal = sprite.palettes[1]
-    pal:resize(#new_colors)
-    for i, hex in ipairs(new_colors) do
-      pal:setColor(i - 1, color_util.from_hex(hex))
+  for _, layer in ipairs(base.all_layers(sprite, not indexed)) do
+    if layer.isTilemap then
+      local used = {}
+      for i, set in ipairs(sprite.tilesets) do
+        if set == layer.tileset then
+          used_tiles[i] = used_tiles[i] or {}
+          used = used_tiles[i]
+        end
+      end
+      for _, cel in ipairs(layer.cels) do
+        for y = 0, cel.image.height - 1 do
+          for x = 0, cel.image.width - 1 do
+            local i = app.pixelColor.tileI(cel.image:getPixel(x, y))
+            used[i] = (used[i] or 0) + 1
+          end
+        end
+      end
+    elseif not layer.isGroup then
+      for _, cel in ipairs(layer.cels) do count(layer, cel.image, 1) end
     end
-  end)
+  end
+  for si, set in ipairs(sprite.tilesets) do
+    local used = used_tiles[si]
+    for i = 1, #set - 1 do
+      -- The pixels of all tiles move along, also of those that are in no map.
+      local times = used and used[i]
+      if times or indexed then count(nil, set:getTile(i), times or 0) end
+    end
+  end
+  if #found == 0 and not clear_shown then return base.error(-32001, "Nothing is drawn, so there are no colors to take. The palette was not changed") end
+  base.by_use(found)
+
+  local clear = indexed and sprite.transparentColor or nil
+  local kept = math.min(#found, indexed and max_colors - 1 or max_colors)
+  local colors = {}
+  for i = 1, kept do colors[i] = color_util.parse(found[i].hex) end
+
+  if not indexed then
+    base.set_palette(sprite, colors, "Generate Palette")
+  else
+    local old = sprite.palettes[1]
+    local at = math.min(clear, kept)
+    table.insert(colors, at + 1, clear < #old and old:getColor(clear) or Color { r = 0, g = 0, b = 0, a = 0 })
+    local pal = Palette(#colors)
+    for i, c in ipairs(colors) do pal:setColor(i - 1, c) end
+    -- On a background everything is opaque, so it has a map of its own.
+    local map, map_background = { [clear] = at }, { [clear] = at }
+    for v = 0, 511 do
+      local background = v > 255
+      v = v % 256
+      if v ~= clear then
+        -- An index the palette does not have shows nothing.
+        local c = v < #old and old:getColor(v) or Color { r = 0, g = 0, b = 0, a = 0 }
+        if background then c = color_util.on_background(old, c, clear) end
+        local best, best_dist = at, math.huge
+        for i, n in ipairs(colors) do
+          if i - 1 ~= at then
+            local dr, dg, db, da = n.red - c.red, n.green - c.green, n.blue - c.blue, n.alpha - c.alpha
+            local dist = dr * dr + dg * dg + db * db + da * da
+            if c.alpha > 0 and dist < best_dist then best, best_dist = i - 1, dist end
+          end
+        end
+        if background then map_background[v] = best else map[v] = best end
+      end
+    end
+    app.transaction("Generate Palette", function()
+      base.remap_indices(sprite, map, map_background)
+      if at ~= clear then sprite.transparentColor = at end
+      sprite:setPalette(pal)
+    end)
+  end
 
   return base.success({
-    unique_colors = #sorted,
-    palette_size = #new_colors,
+    unique_colors = #found + (clear_shown and 1 or 0),
+    palette_size = #sprite.palettes[1],
+    note = indexed and string.format("Entry %d of the new palette is the transparent one. The pixels were moved to the new entries%s", sprite.transparentColor,
+      kept < #found and string.format(", %d colors to the nearest one that is left", #found - kept) or "") or nil,
   })
 end
 
@@ -2694,95 +3844,94 @@ function palette_cmds.sort_palette(params)
   local sort_by = base.optional_string(params, "sort_by", "hue")
   local reverse = base.optional_bool(params, "reverse", false)
   local palette = sprite.palettes[1]
+  local indexed = sprite.colorMode == ColorMode.INDEXED
+  local key = {
+    hue = function(c) return c.hslHue end, saturation = function(c) return c.hslSaturation end,
+    lightness = function(c) return c.hslLightness end, brightness = function(c) return c.hslLightness end,
+    red = function(c) return c.red end, green = function(c) return c.green end, blue = function(c) return c.blue end,
+  }
+  if not key[sort_by] then
+    return base.error_invalid_params("sort_by must be hue, saturation, lightness, brightness, red, green or blue, got " .. base.show(sort_by))
+  end
 
-  local colors = {}
+  if indexed then
+    local e2 = base.check_one_palette(sprite)
+    if e2 then return e2 end
+  end
+
+  -- The transparent entry of an indexed sprite stays where it is.
+  local fixed = indexed and sprite.transparentColor or -1
+  local entries = {}
   for i = 0, #palette - 1 do
-    local c = palette:getColor(i)
-    colors[#colors + 1] = {
-      index = i,
-      color = c,
-      hex = color_util.to_hex(c),
-      h = c.hslHue,
-      s = c.hslSaturation,
-      l = c.hslLightness,
-    }
+    if i ~= fixed then
+      local c = palette:getColor(i)
+      entries[#entries + 1] = { index = i, color = c, key = key[sort_by](c) }
+    end
   end
+  table.sort(entries, function(a, b)
+    if a.key ~= b.key then
+      if reverse then return a.key > b.key end
+      return a.key < b.key
+    end
+    return a.index < b.index
+  end)
 
-  if sort_by == "hue" then
-    table.sort(colors, function(a, b) return a.h < b.h end)
-  elseif sort_by == "saturation" then
-    table.sort(colors, function(a, b) return a.s < b.s end)
-  elseif sort_by == "lightness" or sort_by == "brightness" then
-    table.sort(colors, function(a, b) return a.l < b.l end)
-  elseif sort_by == "red" then
-    table.sort(colors, function(a, b) return a.color.red < b.color.red end)
-  elseif sort_by == "green" then
-    table.sort(colors, function(a, b) return a.color.green < b.color.green end)
-  elseif sort_by == "blue" then
-    table.sort(colors, function(a, b) return a.color.blue < b.color.blue end)
-  end
-
-  if reverse then
-    local reversed = {}
-    for i = #colors, 1, -1 do reversed[#reversed + 1] = colors[i] end
-    colors = reversed
+  local map, pos = {}, 0
+  local new = Palette(palette)
+  for _, e in ipairs(entries) do
+    if pos == fixed then pos = pos + 1 end
+    new:setColor(pos, e.color)
+    map[e.index] = pos
+    pos = pos + 1
   end
 
   app.transaction("Sort Palette", function()
-    for i, entry in ipairs(colors) do
-      palette:setColor(i - 1, entry.color)
-    end
+    if indexed then base.remap_indices(sprite, map) end
+    sprite:setPalette(new)
   end)
 
-  return base.success({ size = #palette, sort_by = sort_by, reverse = reverse })
+  return base.success({
+    size = #sprite.palettes[1], sort_by = sort_by, reverse = reverse,
+    note = indexed and "The pixels were moved along with their colors, so the picture is the same. The transparent entry stays where it was" or nil,
+  })
 end
 
 function palette_cmds.import_palette_from_image(params)
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
+  local max_colors, e2 = base.int(params, "max_colors", { min = 1, max = 256, default = 256 })
+  if e2 then return e2 end
+  local sprite, e3 = base.get_sprite()
+  if e3 then return e3 end
 
-  local max_colors = base.optional_number(params, "max_colors", 256)
+  local img, e4 = base.load_rgb(path)
+  if e4 then return e4 end
 
-  local img = Image { fromFile = path }
-  if not img then
-    return base.error(-32603, "Failed to load image: " .. path)
-  end
-
-  local color_counts = {}
+  local pc = app.pixelColor
+  local found, of_value = {}, {}
   for y = 0, img.height - 1 do
     for x = 0, img.width - 1 do
       local pv = img:getPixel(x, y)
-      local r = app.pixelColor.rgbaR(pv)
-      local g = app.pixelColor.rgbaG(pv)
-      local b = app.pixelColor.rgbaB(pv)
-      local a = app.pixelColor.rgbaA(pv)
-      if a > 0 then
-        local hex = string.format("#%02X%02X%02X", r, g, b)
-        color_counts[hex] = (color_counts[hex] or 0) + 1
+      if pc.rgbaA(pv) > 0 then
+        local rgb = pc.rgba(pc.rgbaR(pv), pc.rgbaG(pv), pc.rgbaB(pv), 255)
+        local e = of_value[rgb]
+        if not e then
+          e = { color = Color { r = pc.rgbaR(pv), g = pc.rgbaG(pv), b = pc.rgbaB(pv) }, count = 0 }
+          of_value[rgb] = e
+          found[#found + 1] = e
+        end
+        e.count = e.count + 1
       end
     end
   end
+  if #found == 0 then return base.error(-32001, "This picture has no visible pixels, so there are no colors to take. The palette was not changed") end
+  base.by_use(found)
 
-  local sorted = {}
-  for hex, count in pairs(color_counts) do
-    sorted[#sorted + 1] = { hex = hex, count = count }
-  end
-  table.sort(sorted, function(a, b) return a.count > b.count end)
+  local colors = {}
+  for i = 1, math.min(#found, max_colors) do colors[i] = found[i].color end
+  base.set_palette(sprite, colors, "Import Palette from Image")
 
-  local sprite, _ = base.get_sprite()
-  if sprite then
-    local count = math.min(#sorted, max_colors)
-    app.transaction("Import Palette from Image", function()
-      local pal = sprite.palettes[1]
-      pal:resize(count)
-      for i = 1, count do
-        pal:setColor(i - 1, color_util.from_hex(sorted[i].hex))
-      end
-    end)
-    return base.success({ palette_size = count, source = path, unique_colors = #sorted })
-  else
-    return base.error_no_sprite()
-  end
+  return base.success({ palette_size = #sprite.palettes[1], source = path, unique_colors = #found, note = base.index_note(sprite) })
 end
 
 ----------------------------------------------------------------------
@@ -2816,49 +3965,35 @@ function tag_cmds.create_tag(params)
 
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
-  local from_frame, e2 = base.require_number(params, "from_frame")
+  local from_frame, to_frame, e2 = base.frame_range(sprite, params)
   if e2 then return e2 end
-  local to_frame, e3 = base.require_number(params, "to_frame")
+  local color, e3 = base.color(params, "color", true)
   if e3 then return e3 end
-
-  if from_frame < 1 or from_frame > #sprite.frames then
-    return base.error_invalid_params("from_frame out of range")
-  end
-  if to_frame < from_frame or to_frame > #sprite.frames then
-    return base.error_invalid_params("to_frame out of range")
-  end
+  local repeats, e4 = base.int(params, "repeat", { min = 0, max = 65535, optional = true })
+  if e4 then return e4 end
+  local ani_dir = base.optional_string(params, "ani_dir", nil)
+  local dirs = {
+    forward = AniDir.FORWARD,
+    reverse = AniDir.REVERSE,
+    ping_pong = AniDir.PING_PONG,
+    ping_pong_reverse = AniDir.PING_PONG_REVERSE,
+  }
+  if ani_dir and not dirs[ani_dir] then return base.error_invalid_params("Unknown ani_dir: " .. ani_dir) end
 
   local tag
   app.transaction("Create Tag", function()
     tag = sprite:newTag(from_frame, to_frame)
     tag.name = name
-
-    local color_hex = base.optional_string(params, "color", nil)
-    if color_hex then
-      tag.color = color_util.from_hex(color_hex)
-    end
-
-    local ani_dir = base.optional_string(params, "ani_dir", nil)
-    if ani_dir then
-      local dirs = {
-        forward = AniDir.FORWARD,
-        reverse = AniDir.REVERSE,
-        ping_pong = AniDir.PING_PONG,
-        ping_pong_reverse = AniDir.PING_PONG_REVERSE,
-      }
-      if dirs[ani_dir] then tag.aniDir = dirs[ani_dir] end
-    end
-
-    local repeat_count = base.optional_number(params, "repeat", nil)
-    if repeat_count then
-      tag.repeats = math.floor(repeat_count)
-    end
+    if color then tag.color = color end
+    if ani_dir then tag.aniDir = dirs[ani_dir] end
+    if repeats then tag.repeats = repeats end
   end)
 
   return base.success({
-    name = name,
-    from_frame = from_frame,
-    to_frame = to_frame,
+    name = tag.name,
+    from_frame = tag.fromFrame.frameNumber,
+    to_frame = tag.toFrame.frameNumber,
+    note = base.named_note(sprite.tags, "tag", name),
   })
 end
 
@@ -2869,14 +4004,14 @@ function tag_cmds.delete_tag(params)
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
 
-  local tag = base.find_tag(sprite, name)
+  local tag, count = base.find_named(sprite.tags, name)
   if not tag then return base.error_tag_not_found(name) end
 
   app.transaction("Delete Tag", function()
     sprite:deleteTag(tag)
   end)
 
-  return base.success({ deleted = name })
+  return base.success({ deleted = name, note = count > 1 and string.format("%d more tags have this name; only the first one was deleted", count - 1) or nil })
 end
 
 function tag_cmds.rename_tag(params)
@@ -2895,7 +4030,7 @@ function tag_cmds.rename_tag(params)
     tag.name = new_name
   end)
 
-  return base.success({ old_name = name, new_name = new_name })
+  return base.success({ old_name = name, new_name = new_name, note = base.named_note(sprite.tags, "tag", new_name) })
 end
 
 function tag_cmds.set_tag_color(params)
@@ -2904,17 +4039,17 @@ function tag_cmds.set_tag_color(params)
 
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
-  local color_hex, e2 = base.require_string(params, "color")
+  local color, e2 = base.color(params, "color")
   if e2 then return e2 end
 
   local tag = base.find_tag(sprite, name)
   if not tag then return base.error_tag_not_found(name) end
 
   app.transaction("Set Tag Color", function()
-    tag.color = color_util.from_hex(color_hex)
+    tag.color = color
   end)
 
-  return base.success({ name = name, color = color_hex })
+  return base.success({ name = name, color = params.color })
 end
 
 function tag_cmds.set_tag_range(params)
@@ -2923,20 +4058,17 @@ function tag_cmds.set_tag_range(params)
 
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
-  local from_frame, e2 = base.require_number(params, "from_frame")
+  local from_frame, to_frame, e2 = base.frame_range(sprite, params)
   if e2 then return e2 end
-  local to_frame, e3 = base.require_number(params, "to_frame")
-  if e3 then return e3 end
 
   local tag = base.find_tag(sprite, name)
   if not tag then return base.error_tag_not_found(name) end
 
   app.transaction("Set Tag Range", function()
-    tag.fromFrame = sprite.frames[from_frame]
-    tag.toFrame = sprite.frames[to_frame]
+    base.set_tag_frames(sprite, tag, from_frame, to_frame)
   end)
 
-  return base.success({ name = name, from_frame = from_frame, to_frame = to_frame })
+  return base.success({ name = name, from_frame = tag.fromFrame.frameNumber, to_frame = tag.toFrame.frameNumber })
 end
 
 ----------------------------------------------------------------------
@@ -2983,29 +4115,29 @@ function slice_cmds.create_slice(params)
 
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
-  local x, e2 = base.require_number(params, "x")
+  local n, e2 = base.ints(params, {
+    { "x", coord = true }, { "y", coord = true }, { "width", { min = 1, max = 65535 } }, { "height", { min = 1, max = 65535 } },
+  })
   if e2 then return e2 end
-  local y, e3 = base.require_number(params, "y")
+  if n.x >= sprite.width or n.y >= sprite.height or n.x + n.width <= 0 or n.y + n.height <= 0 then
+    return base.error_invalid_params(string.format("The slice (%d,%d %dx%d) is completely outside the canvas (%dx%d)",
+      n.x, n.y, n.width, n.height, sprite.width, sprite.height))
+  end
+  local color, e3 = base.color(params, "color", true)
   if e3 then return e3 end
-  local w, e4 = base.require_number(params, "width")
-  if e4 then return e4 end
-  local h, e5 = base.require_number(params, "height")
-  if e5 then return e5 end
 
   local slice
   app.transaction("Create Slice", function()
-    slice = sprite:newSlice(Rectangle(x, y, w, h))
+    slice = sprite:newSlice(Rectangle(n.x, n.y, n.width, n.height))
     slice.name = name
-
-    local color_hex = base.optional_string(params, "color", nil)
-    if color_hex then
-      slice.color = color_util.from_hex(color_hex)
-    end
+    if color then slice.color = color end
   end)
 
+  local b = slice.bounds
   return base.success({
     name = name,
-    bounds = { x = x, y = y, width = w, height = h },
+    bounds = { x = b.x, y = b.y, width = b.width, height = b.height },
+    note = base.named_note(sprite.slices, "slice", name),
   })
 end
 
@@ -3016,14 +4148,7 @@ function slice_cmds.delete_slice(params)
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
 
-  local target = nil
-  for _, slice in ipairs(sprite.slices) do
-    if slice.name == name then
-      target = slice
-      break
-    end
-  end
-
+  local target, count = base.find_named(sprite.slices, name)
   if not target then
     return base.error(-32001, "Slice not found: " .. name)
   end
@@ -3032,7 +4157,7 @@ function slice_cmds.delete_slice(params)
     sprite:deleteSlice(target)
   end)
 
-  return base.success({ deleted = name })
+  return base.success({ deleted = name, note = count > 1 and string.format("%d more slices have this name; only the first one was deleted", count - 1) or nil })
 end
 
 function slice_cmds.set_slice_9patch(params)
@@ -3041,30 +4166,28 @@ function slice_cmds.set_slice_9patch(params)
 
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
-  local cx, e2 = base.require_number(params, "center_x")
-  if e2 then return e2 end
-  local cy, e3 = base.require_number(params, "center_y")
-  if e3 then return e3 end
-  local cw, e4 = base.require_number(params, "center_width")
-  if e4 then return e4 end
-  local ch, e5 = base.require_number(params, "center_height")
-  if e5 then return e5 end
-
-  local target = nil
-  for _, slice in ipairs(sprite.slices) do
-    if slice.name == name then target = slice; break end
-  end
+  local target = base.find_named(sprite.slices, name)
   if not target then
     return base.error(-32001, "Slice not found: " .. name)
   end
+  local n, e2 = base.ints(params, {
+    { "center_x", { min = 0 } }, { "center_y", { min = 0 } }, { "center_width", { min = 1 } }, { "center_height", { min = 1 } },
+  })
+  if e2 then return e2 end
+  local b = target.bounds
+  if n.center_x + n.center_width > b.width or n.center_y + n.center_height > b.height then
+    return base.error_invalid_params(string.format("The center (%d,%d %dx%d) does not fit into the slice, which is %dx%d",
+      n.center_x, n.center_y, n.center_width, n.center_height, b.width, b.height))
+  end
 
   app.transaction("Set 9-Patch", function()
-    target.center = Rectangle(cx, cy, cw, ch)
+    target.center = Rectangle(n.center_x, n.center_y, n.center_width, n.center_height)
   end)
 
+  local c = target.center
   return base.success({
     name = name,
-    center = { x = cx, y = cy, width = cw, height = ch },
+    center = { x = c.x, y = c.y, width = c.width, height = c.height },
   })
 end
 
@@ -3074,63 +4197,65 @@ function slice_cmds.set_slice_pivot(params)
 
   local name, e1 = base.require_string(params, "name")
   if e1 then return e1 end
-  local px, e2 = base.require_number(params, "pivot_x")
+  local n, e2 = base.ints(params, { { "pivot_x", coord = true }, { "pivot_y", coord = true } })
   if e2 then return e2 end
-  local py, e3 = base.require_number(params, "pivot_y")
-  if e3 then return e3 end
 
-  local target = nil
-  for _, slice in ipairs(sprite.slices) do
-    if slice.name == name then target = slice; break end
-  end
+  local target = base.find_named(sprite.slices, name)
   if not target then
     return base.error(-32001, "Slice not found: " .. name)
   end
 
   app.transaction("Set Slice Pivot", function()
-    target.pivot = Point(px, py)
+    target.pivot = Point(n.pivot_x, n.pivot_y)
   end)
 
-  return base.success({ name = name, pivot = { x = px, y = py } })
+  return base.success({ name = name, pivot = { x = target.pivot.x, y = target.pivot.y } })
 end
 
 ----------------------------------------------------------------------
 -- Tilemap Commands
 ----------------------------------------------------------------------
 local tilemap_cmds = {}
+local tile_util = {}
+local TILE_FLIP_X = 0x80000000
+local TILE_FLIP_Y = 0x40000000
+local TILE_FLIP_D = 0x20000000
 
 function tilemap_cmds.create_tilemap_layer(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local tile_width, e1 = base.require_number(params, "tile_width")
+  local n, e1 = base.ints(params, { { "tile_width", { min = 1, max = 4096 } }, { "tile_height", { min = 1, max = 4096 } } })
   if e1 then return e1 end
-  local tile_height, e2 = base.require_number(params, "tile_height")
-  if e2 then return e2 end
+  local tile_width, tile_height = n.tile_width, n.tile_height
 
   local name = base.optional_string(params, "name", nil)
-
-  sprite.gridBounds = Rectangle(0, 0, tile_width, tile_height)
+  local before = #base.all_layers(sprite)
 
   local layer
   app.transaction("Create Tilemap Layer", function()
+    sprite.gridBounds = Rectangle(0, 0, tile_width, tile_height)
     -- NewLayer{tilemap=true} creates the tilemap layer directly. The previous
     -- sprite:newLayer() call left an orphan empty layer behind on every call.
     -- gridBounds is passed explicitly: without it NewLayer takes the grid of
     -- the active site (e.g. the active tilemap layer's tileset), so a second
     -- tilemap layer silently inherited the previous tile size.
     app.command.NewLayer { tilemap = true, gridBounds = Rectangle(0, 0, tile_width, tile_height) }
-    layer = app.layer
+    if #base.all_layers(sprite) > before then layer = app.layer end
     if name and layer then
       layer.name = name
     end
   end)
+  if not layer or not layer.isTilemap then
+    return base.error(-32603, "Aseprite did not create the tilemap layer")
+  end
 
   return base.success({
-    name = layer and layer.name or "Tilemap",
-    tile_width = tile_width,
-    tile_height = tile_height,
-    is_tilemap = layer and layer.isTilemap or false,
+    name = layer.name,
+    tile_width = layer.tileset.grid.tileSize.width,
+    tile_height = layer.tileset.grid.tileSize.height,
+    is_tilemap = true,
+    note = base.same_name_note(sprite, layer.name),
   })
 end
 
@@ -3166,66 +4291,24 @@ function tilemap_cmds.set_tile(params)
 
   local layer_name, e1 = base.require_string(params, "layer")
   if e1 then return e1 end
-  local col, e2 = base.require_number(params, "col")
+  local n, e2 = base.ints(params, { { "col", { min = -65535, max = 65535 } }, { "row", { min = -65535, max = 65535 } } })
   if e2 then return e2 end
-  local row, e3 = base.require_number(params, "row")
+  local layer, e3 = tile_util.require_tilemap(sprite, layer_name)
   if e3 then return e3 end
-  local tile_index, e4 = base.require_number(params, "tile_index")
+  local tile_index, e4 = tile_util.index_param(layer, params)
   if e4 then return e4 end
+  local frame, e5 = base.get_target_frame(sprite, params)
+  if e5 then return e5 end
+  local e6 = tile_util.check_growth(sprite, layer, frame, n.col, n.row, 1, 1)
+  if e6 then return e6 end
 
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-  if not layer.isTilemap then
-    return base.error(-32001, "Layer is not a tilemap: " .. layer_name)
-  end
-
-  local frame_num = base.optional_number(params, "frame", nil)
-  local frame = frame_num and sprite.frames[frame_num] or app.frame
-
-  col = base.to_int(col)
-  row = base.to_int(row)
-  tile_index = base.to_int(tile_index)
-
-  local err_out = nil
+  local tiles_added = 0
   app.transaction("Set Tile", function()
-    -- Create the tilemap cel on demand (mirrors get_target_image for regular
-    -- layers); a fresh tilemap layer has no cel, which made set_tile unusable.
-    local cel = layer:cel(frame.frameNumber)
-    if not cel then
-      local gw = sprite.gridBounds.width
-      local gh = sprite.gridBounds.height
-      if gw < 1 then gw = 16 end
-      if gh < 1 then gh = 16 end
-      local cols = math.max(col + 1, math.ceil(sprite.width / gw))
-      local rows = math.max(row + 1, math.ceil(sprite.height / gh))
-      local img = Image(ImageSpec { width = cols, height = rows, colorMode = ColorMode.TILEMAP })
-      img:clear(0)
-      cel = sprite:newCel(layer, frame, img, Point(0, 0))
-    end
-
-    -- Grow the tilemap image if the target cell is outside it.
-    if col >= cel.image.width or row >= cel.image.height then
-      local nw = math.max(col + 1, cel.image.width)
-      local nh = math.max(row + 1, cel.image.height)
-      local ni = Image(ImageSpec { width = nw, height = nh, colorMode = ColorMode.TILEMAP })
-      ni:clear(0)
-      ni:drawImage(cel.image, Point(0, 0))
-      cel.image = ni
-    end
-
-    -- The tileset must already hold tile_index+1 tiles; add empty tiles as needed.
-    local tileset = layer.tileset
-    if tileset then
-      while #tileset <= tile_index do
-        sprite:newTile(tileset)
-      end
-    end
-
-    cel.image:putPixel(col, row, tile_index)
+    tiles_added = tile_util.add_empty_tiles(sprite, layer, tile_index)
+    tile_util.edit(sprite, layer, frame, n.col, n.row, 1, 1, function(put) put(n.col, n.row, tile_index) end)
   end)
-  if err_out then return err_out end
 
-  return base.success({ col = col, row = row, tile_index = tile_index })
+  return base.success({ col = n.col, row = n.row, tile_index = tile_index, empty_tiles_added = tiles_added })
 end
 
 function tilemap_cmds.get_tile(params)
@@ -3234,24 +4317,22 @@ function tilemap_cmds.get_tile(params)
 
   local layer_name, e1 = base.require_string(params, "layer")
   if e1 then return e1 end
-  local col, e2 = base.require_number(params, "col")
+  local n, e2 = base.ints(params, { { "col", { min = -65535, max = 65535 } }, { "row", { min = -65535, max = 65535 } } })
   if e2 then return e2 end
-  local row, e3 = base.require_number(params, "row")
+  local layer, e3 = tile_util.require_tilemap(sprite, layer_name)
   if e3 then return e3 end
+  local frame, e4 = base.get_target_frame(sprite, params)
+  if e4 then return e4 end
 
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-
-  local frame_num = base.optional_number(params, "frame", nil)
-  local frame = frame_num and sprite.frames[frame_num] or app.frame
-
-  local cel = layer:cel(frame.frameNumber)
-  if not cel then
-    return base.success({ col = col, row = row, tile_index = -1, empty = true })
+  local value, inside = tile_util.get(layer, layer:cel(frame.frameNumber), n.col, n.row)
+  if not inside then
+    return base.success({ col = n.col, row = n.row, tile_index = -1, empty = true })
   end
-
-  local tile_index = cel.image:getPixel(col, row)
-  return base.success({ col = col, row = row, tile_index = tile_index })
+  local index, flags = app.pixelColor.tileI(value), app.pixelColor.tileF(value)
+  return base.success({
+    col = n.col, row = n.row, tile_index = index, empty = index == 0,
+    flip_x = flags & TILE_FLIP_X ~= 0, flip_y = flags & TILE_FLIP_Y ~= 0, flip_d = flags & TILE_FLIP_D ~= 0,
+  })
 end
 
 function tilemap_cmds.get_tilemap_info(params)
@@ -3260,28 +4341,25 @@ function tilemap_cmds.get_tilemap_info(params)
 
   local layer_name, e1 = base.require_string(params, "layer")
   if e1 then return e1 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-  if not layer.isTilemap then
-    return base.error(-32001, "Layer is not a tilemap: " .. layer_name)
-  end
-
-  local frame_num = base.optional_number(params, "frame", nil)
-  local frame = frame_num and sprite.frames[frame_num] or app.frame
+  local layer, e2 = tile_util.require_tilemap(sprite, layer_name)
+  if e2 then return e2 end
+  local frame, e3 = base.get_target_frame(sprite, params)
+  if e3 then return e3 end
 
   local cel = layer:cel(frame.frameNumber)
   local grid_cols = 0
   local grid_rows = 0
+  local first_col, first_row = 0, 0
   local used_tiles = {}
 
   if cel then
     grid_cols = cel.image.width
     grid_rows = cel.image.height
+    first_col, first_row = tile_util.cel_offset(layer, cel)
     local seen = {}
     for y = 0, grid_rows - 1 do
       for x = 0, grid_cols - 1 do
-        local idx = cel.image:getPixel(x, y)
+        local idx = app.pixelColor.tileI(cel.image:getPixel(x, y))
         if not seen[idx] then
           seen[idx] = true
           used_tiles[#used_tiles + 1] = idx
@@ -3296,9 +4374,11 @@ function tilemap_cmds.get_tilemap_info(params)
     layer = layer_name,
     grid_cols = grid_cols,
     grid_rows = grid_rows,
-    tile_width = tileset and tileset.grid.tileSize.width or 0,
-    tile_height = tileset and tileset.grid.tileSize.height or 0,
-    tile_count = tileset and #tileset or 0,
+    first_col = first_col,
+    first_row = first_row,
+    tile_width = tileset.grid.tileSize.width,
+    tile_height = tileset.grid.tileSize.height,
+    tile_count = #tileset,
     used_tile_indices = used_tiles,
   })
 end
@@ -3311,7 +4391,6 @@ end
 -- left/up), so the cel position is converted to a cell offset here.
 -- Tile values keep their flip flags (high bits) — only the index is remapped.
 ----------------------------------------------------------------------
-local tile_util = {}
 
 function tile_util.require_tilemap(sprite, name)
   local layer = base.find_layer(sprite, name)
@@ -3336,78 +4415,118 @@ function tile_util.cel_offset(layer, cel)
   return math.floor((cel.position.x - ox) / tw), math.floor((cel.position.y - oy) / th)
 end
 
--- Raw tile value (index + flags) at a grid cell; 0 (empty) outside the cel.
+-- tile_index: an existing tile or one a little further (then empty ones are
+-- added up to it). A typo must not add thousands of them.
+function tile_util.index_param(layer, params)
+  local n = #layer.tileset
+  local index, err = base.int(params, "tile_index", { min = 0, max = n - 1 + 1000,
+    hint = string.format("The tileset has %d tiles (0-%d)", n, n - 1) })
+  if err then return nil, err end
+  local tw, th = tile_util.grid(layer)
+  if index >= n and (index + 1 - n) * tw * th > base.MAX_PIXELS then
+    return nil, base.error_invalid_params(string.format("tile_index %d would add %d empty tiles of %dx%d pixels, which is too much. The tileset has %d tiles (0-%d)",
+      index, index + 1 - n, tw, th, n, n - 1))
+  end
+  return index, nil
+end
+
+function tile_util.add_empty_tiles(sprite, layer, tile_index)
+  local added = 0
+  while #layer.tileset <= tile_index do
+    sprite:newTile(layer.tileset)
+    added = added + 1
+  end
+  return added
+end
+
+-- First and last cell of the map on `frame` once it covers the given cells.
+function tile_util.grown(sprite, layer, frame, col, row, w, h)
+  local tw, th = tile_util.grid(layer)
+  local cel = layer:cel(frame.frameNumber)
+  local c0, r0, cw, ch = 0, 0, math.ceil(sprite.width / tw), math.ceil(sprite.height / th)
+  if cel then
+    c0, r0 = tile_util.cel_offset(layer, cel)
+    cw, ch = cel.image.width, cel.image.height
+  end
+  return math.min(c0, col), math.min(r0, row), math.max(c0 + cw, col + w) - 1, math.max(r0 + ch, row + h) - 1, cel
+end
+
+function tile_util.check_growth(sprite, layer, frame, col, row, w, h)
+  local c0, r0, c1, r1 = tile_util.grown(sprite, layer, frame, col, row, w, h)
+  local gw, gh = c1 - c0 + 1, r1 - r0 + 1
+  if gw > 65535 or gh > 65535 or gw * gh > 4194304 then
+    return base.error_invalid_params(string.format("The map would grow to %d x %d tiles. Use a cell nearer to it", gw, gh))
+  end
+  local tw, th, ox, oy = tile_util.grid(layer)
+  local cel = layer:cel(frame.frameNumber)
+  if cel then -- it need not lie on the grid
+    local oc, orow = tile_util.cel_offset(layer, cel)
+    ox, oy = cel.position.x - oc * tw, cel.position.y - orow * th
+  end
+  if ox + c0 * tw < base.CEL_RANGE.min or oy + r0 * th < base.CEL_RANGE.min then
+    return base.error_invalid_params(string.format("The map would start at %d,%d, and an .aseprite file only holds positions down to %d. Use a cell nearer to it",
+      ox + c0 * tw, oy + r0 * th, base.CEL_RANGE.min))
+  end
+  return nil
+end
+
+-- Changes the map on `frame` in one step that can be undone; the cel is created
+-- or grown (also to the left and up). Must run inside a transaction. fn gets a
+-- function put(col, row, value).
+function tile_util.edit(sprite, layer, frame, col, row, w, h, fn)
+  local tw, th, ox, oy = tile_util.grid(layer)
+  local c0, r0, c1, r1, cel = tile_util.grown(sprite, layer, frame, col, row, w, h)
+  local pos = Point(ox + c0 * tw, oy + r0 * th)
+  local old, img = cel and cel.image, nil
+  if old and old.width == c1 - c0 + 1 and old.height == r1 - r0 + 1 then
+    img, pos = old:clone(), cel.position
+  else
+    img = Image(ImageSpec { width = c1 - c0 + 1, height = r1 - r0 + 1, colorMode = ColorMode.TILEMAP })
+    img:clear(0)
+    if old then
+      -- Copy cell values explicitly (no blending semantics for tile values).
+      local oc, orow = tile_util.cel_offset(layer, cel)
+      for y = 0, old.height - 1 do
+        for x = 0, old.width - 1 do
+          img:putPixel(x + oc - c0, y + orow - r0, old:getPixel(x, y))
+        end
+      end
+      -- A cel need not lie on the grid: what is there stays where it is.
+      pos = Point(cel.position.x + (c0 - oc) * tw, cel.position.y + (r0 - orow) * th)
+    end
+  end
+  fn(function(c, r, value) img:putPixel(c - c0, r - r0, value) end)
+  if cel then
+    cel.image = img
+    if cel.position.x ~= pos.x or cel.position.y ~= pos.y then cel.position = pos end
+  else
+    sprite:newCel(layer, frame, img, pos)
+  end
+end
+
+-- Raw tile value (index + flags) at a grid cell, and whether the map covers it;
+-- 0 (empty) outside the cel.
 function tile_util.get(layer, cel, col, row)
-  if not cel then return 0 end
+  if not cel then return 0, false end
   local c0, r0 = tile_util.cel_offset(layer, cel)
   local lx, ly = col - c0, row - r0
   local img = cel.image
-  if lx < 0 or ly < 0 or lx >= img.width or ly >= img.height then return 0 end
-  return img:getPixel(lx, ly)
-end
-
--- Ensure the layer has a tilemap cel on `frame` covering the cell rect;
--- creates or grows it (also to the left/up). Must run inside a transaction.
-function tile_util.ensure_cel(sprite, layer, frame, col, row, w, h)
-  local tw, th, ox, oy = tile_util.grid(layer)
-  local cel = layer:cel(frame.frameNumber)
-  if not cel then
-    local c0 = math.min(0, col)
-    local r0 = math.min(0, row)
-    local c1 = math.max(math.ceil(sprite.width / tw), col + w) - 1
-    local r1 = math.max(math.ceil(sprite.height / th), row + h) - 1
-    local img = Image(ImageSpec { width = c1 - c0 + 1, height = r1 - r0 + 1, colorMode = ColorMode.TILEMAP })
-    img:clear(0)
-    return sprite:newCel(layer, frame, img, Point(ox + c0 * tw, oy + r0 * th))
-  end
-  local c0, r0 = tile_util.cel_offset(layer, cel)
-  local cw, ch = cel.image.width, cel.image.height
-  local nc0 = math.min(c0, col)
-  local nr0 = math.min(r0, row)
-  local nc1 = math.max(c0 + cw, col + w) - 1
-  local nr1 = math.max(r0 + ch, row + h) - 1
-  if nc0 == c0 and nr0 == r0 and nc1 == c0 + cw - 1 and nr1 == r0 + ch - 1 then
-    return cel
-  end
-  local ni = Image(ImageSpec { width = nc1 - nc0 + 1, height = nr1 - nr0 + 1, colorMode = ColorMode.TILEMAP })
-  ni:clear(0)
-  -- Copy cell values explicitly (no blending semantics for tile values).
-  local old = cel.image
-  local dx, dy = c0 - nc0, r0 - nr0
-  for y = 0, ch - 1 do
-    for x = 0, cw - 1 do
-      ni:putPixel(x + dx, y + dy, old:getPixel(x, y))
-    end
-  end
-  cel.image = ni
-  cel.position = Point(ox + nc0 * tw, oy + nr0 * th)
-  return cel
-end
-
-function tile_util.put(layer, cel, col, row, value)
-  local c0, r0 = tile_util.cel_offset(layer, cel)
-  cel.image:putPixel(col - c0, row - r0, value)
+  if lx < 0 or ly < 0 or lx >= img.width or ly >= img.height then return 0, false end
+  return img:getPixel(lx, ly), true
 end
 
 local function tile_rect_params(params, prefix_col, prefix_row)
-  local col, e1 = base.require_number(params, prefix_col)
-  if e1 then return nil, nil, nil, nil, e1 end
-  local row, e2 = base.require_number(params, prefix_row)
-  if e2 then return nil, nil, nil, nil, e2 end
-  local w = base.to_int(params.width, 1)
-  local h = base.to_int(params.height, 1)
-  if w < 1 or h < 1 then
-    return nil, nil, nil, nil, base.error_invalid_params("width and height must be >= 1")
-  end
-  if w * h > 1048576 then
+  local n, err = base.ints(params, {
+    { prefix_col, { min = -65535, max = 65535 } }, { prefix_row, { min = -65535, max = 65535 } },
+    { "width", { min = 1, max = 65535, default = 1 } }, { "height", { min = 1, max = 65535, default = 1 } },
+  })
+  if err then return nil, nil, nil, nil, err end
+  if n.width * n.height > 1048576 then
     return nil, nil, nil, nil, base.error_invalid_params("tile rect too large (max 1048576 cells)")
   end
-  return base.to_int(col), base.to_int(row), w, h, nil
+  return n[prefix_col], n[prefix_row], n.width, n.height, nil
 end
 
-local TILE_FLIP_X = 0x80000000
-local TILE_FLIP_Y = 0x40000000
-local TILE_FLIP_D = 0x20000000
 
 function tilemap_cmds.fill_tiles(params)
   local sprite, err = base.get_sprite()
@@ -3418,12 +4537,12 @@ function tilemap_cmds.fill_tiles(params)
   if e2 then return e2 end
   local col, row, w, h, e3 = tile_rect_params(params, "col", "row")
   if e3 then return e3 end
-  local tile_index, e4 = base.require_number(params, "tile_index")
+  local tile_index, e4 = tile_util.index_param(layer, params)
   if e4 then return e4 end
-  tile_index = base.to_int(tile_index)
-  if tile_index < 0 then return base.error_invalid_params("tile_index must be >= 0") end
   local frame, e5 = base.get_target_frame(sprite, params)
   if e5 then return e5 end
+  local e6 = tile_util.check_growth(sprite, layer, frame, col, row, w, h)
+  if e6 then return e6 end
 
   local flags = 0
   if base.optional_bool(params, "flip_x", false) then flags = flags | TILE_FLIP_X end
@@ -3433,17 +4552,12 @@ function tilemap_cmds.fill_tiles(params)
 
   local tiles_added = 0
   app.transaction("Fill Tiles", function()
-    local tileset = layer.tileset
-    while #tileset <= tile_index do
-      sprite:newTile(tileset)
-      tiles_added = tiles_added + 1
-    end
-    local cel = tile_util.ensure_cel(sprite, layer, frame, col, row, w, h)
-    for r = row, row + h - 1 do
-      for c = col, col + w - 1 do
-        tile_util.put(layer, cel, c, r, value)
+    tiles_added = tile_util.add_empty_tiles(sprite, layer, tile_index)
+    tile_util.edit(sprite, layer, frame, col, row, w, h, function(put)
+      for r = row, row + h - 1 do
+        for c = col, col + w - 1 do put(c, r, value) end
       end
-    end
+    end)
   end)
 
   return base.success({
@@ -3472,14 +4586,15 @@ function tilemap_cmds.copy_tiles(params)
   if e5 then return e5 end
   local dst_frame = src_frame
   if params.target_frame ~= nil then
-    local tf = base.to_int(params.target_frame)
-    if tf < 1 or tf > #sprite.frames then
-      return base.error_invalid_params(string.format("target_frame %d out of range (1-%d)", tf, #sprite.frames))
-    end
-    dst_frame = sprite.frames[tf]
+    local e6
+    dst_frame, e6 = base.frame(sprite, params, "target_frame")
+    if e6 then return e6 end
   end
-  local tcol = base.to_int(params.target_col, col)
-  local trow = base.to_int(params.target_row, row)
+  local n, e7 = base.ints(params, { { "target_col", { min = -65535, max = 65535, default = col } }, { "target_row", { min = -65535, max = 65535, default = row } } })
+  if e7 then return e7 end
+  local tcol, trow = n.target_col, n.target_row
+  local e8 = tile_util.check_growth(sprite, dst_layer, dst_frame, tcol, trow, w, h)
+  if e8 then return e8 end
   local add_missing = base.optional_bool(params, "add_missing_tiles", true)
   local skip_empty = base.optional_bool(params, "skip_empty", false)
 
@@ -3500,7 +4615,7 @@ function tilemap_cmds.copy_tiles(params)
   local block = {}
   for r = 0, h - 1 do
     for c = 0, w - 1 do
-      block[r * w + c] = tile_util.get(src_layer, src_cel, col + c, row + r)
+      block[r * w + c] = (tile_util.get(src_layer, src_cel, col + c, row + r))
     end
   end
 
@@ -3508,7 +4623,6 @@ function tilemap_cmds.copy_tiles(params)
   local unmatched = {}      -- src indices with no match (add_missing=false)
   local added = 0
   local copied = 0
-  local err_out = nil
 
   app.transaction("Copy Tiles", function()
     local function map_index(si)
@@ -3536,26 +4650,21 @@ function tilemap_cmds.copy_tiles(params)
       return found
     end
 
-    local dst_cel = tile_util.ensure_cel(sprite, dst_layer, dst_frame, tcol, trow, w, h)
-    for r = 0, h - 1 do
-      for c = 0, w - 1 do
-        local v = block[r * w + c]
-        local si = app.pixelColor.tileI(v)
-        if not (skip_empty and si == 0) then
-          local di = map_index(si)
-          if si ~= 0 and di == 0 then
+    tile_util.edit(sprite, dst_layer, dst_frame, tcol, trow, w, h, function(put)
+      for r = 0, h - 1 do
+        for c = 0, w - 1 do
+          local v = block[r * w + c]
+          local si = app.pixelColor.tileI(v)
+          if not (skip_empty and si == 0) then
+            local di = map_index(si)
             -- unmatched: leave target empty
-            tile_util.put(dst_layer, dst_cel, tcol + c, trow + r, 0)
-          else
-            tile_util.put(dst_layer, dst_cel, tcol + c, trow + r,
-              app.pixelColor.tile(di, app.pixelColor.tileF(v)))
+            put(tcol + c, trow + r, di == 0 and 0 or app.pixelColor.tile(di, app.pixelColor.tileF(v)))
+            copied = copied + 1
           end
-          copied = copied + 1
         end
       end
-    end
+    end)
   end)
-  if err_out then return err_out end
 
   local remap_out = {}
   if not same_tileset then
@@ -3588,43 +4697,71 @@ function export_cmds.export_png(params)
 
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
+  local frame_num, e2 = base.int(params, "frame", { min = 1, max = #sprite.frames, optional = true })
+  if e2 then return e2 end
+  local scale, e3 = base.scale(sprite, params)
+  if e3 then return e3 end
+  local e4 = base.check_picture_type(path)
+  if e4 then return e4 end
 
-  local frame_num = base.optional_number(params, "frame", nil)
-
-  if app.fs.filePath(path) ~= "" and not app.fs.isDirectory(app.fs.filePath(path)) then
-    app.fs.makeAllDirectories(app.fs.filePath(path))
+  local from, to = frame_num or 1, frame_num or #sprite.frames
+  local numbered = path:find("{frame}", 1, true) ~= nil
+  local pattern, note = path, nil
+  if from ~= to and not numbered then
+    -- Without a place for the number every frame would overwrite the last one.
+    pattern = path:sub(1, #path - #app.fs.fileExtension(path) - 1) .. "{frame}." .. app.fs.fileExtension(path)
+    note = "One file per frame: the frame number was added to the name. Use {frame} in the path to choose its place, or frame for a single one"
   end
 
-  if frame_num then
-    if frame_num < 1 or frame_num > #sprite.frames then
-      return base.error_invalid_params("Frame out of range")
-    end
-    local img = Image(sprite.spec)
-    img:drawSprite(sprite, frame_num)
-    img:saveAs(path)
-  else
-    if #sprite.frames == 1 then
-      local img = Image(sprite.spec)
-      img:drawSprite(sprite, 1)
-      img:saveAs(path)
-    else
-      for i = 1, #sprite.frames do
-        local frame_path = path:gsub("{frame}", string.format("%03d", i))
-        local img = Image(sprite.spec)
-        img:drawSprite(sprite, i)
-        img:saveAs(frame_path)
-      end
-    end
+  local targets = {}
+  for i = from, to do targets[#targets + 1] = (pattern:gsub("{frame}", string.format("%03d", i))) end
+  if numbered or pattern ~= path then
+    -- With {frame} in the path, the files this very sprite was opened from
+    -- (a numbered sequence) are what the caller names.
+    local e5 = base.check_sources(targets, numbered and sprite or nil)
+    if e5 then return e5 end
   end
 
-  local resolved, exists, rewritten = base.resolve_saved_path(path)
+  local files = {}
+  for i = from, to do
+    local file = targets[i - from + 1]
+    local e5 = base.save_image(sprite, base.render_scaled(sprite, i, scale), file)
+    if e5 then
+      if #files > 0 then e5.error.message = e5.error.message .. string.format(" (%d of %d frames were exported before that)", #files, to - from + 1) end
+      return e5
+    end
+    files[#files + 1] = app.fs.normalizePath(file)
+  end
+
+  local resolved, exists, rewritten = base.resolve_saved_path(files[1])
+  local _, _, was_posix = base.resolve_saved_path(path)
   return base.success({
     path = resolved,
     requested_path = path,
     exists = exists,
-    path_rewritten = rewritten,
-    frames_exported = frame_num and 1 or #sprite.frames,
+    path_rewritten = rewritten or was_posix,
+    frames_exported = #files,
+    files = #files > 1 and files or nil,
+    note = note,
   })
+end
+
+-- The path of a file as seen from the folder of another one ("run.png",
+-- "../textures/run.png"); the whole path when they are on different drives.
+function base.relative_path(path, from)
+  local function parts(p)
+    local out = {}
+    for s in app.fs.normalizePath(p):gsub("\\", "/"):gmatch("[^/]+") do out[#out + 1] = s end
+    return out
+  end
+  local a, b = parts(path), parts(from)
+  local same = 0
+  while same < #a - 1 and same < #b - 1 and a[same + 1] == b[same + 1] do same = same + 1 end
+  local function absolute(p) return p:match("^[/\\]") or p:match("^%a:") end
+  if same == 0 and absolute(path) and not (path:match("^/[^/]") and from:match("^/[^/]")) then
+    return (app.fs.normalizePath(path):gsub("\\", "/"))
+  end
+  return string.rep("../", #b - 1 - same) .. table.concat(a, "/", same + 1)
 end
 
 function export_cmds.export_sprite_sheet(params)
@@ -3633,67 +4770,109 @@ function export_cmds.export_sprite_sheet(params)
 
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
-
-  local sheet_type_str = base.optional_string(params, "sheet_type", "horizontal")
-  local columns = base.optional_number(params, "columns", nil)
-  local padding = base.optional_number(params, "padding", 0)
+  local json_path = base.optional_string(params, "json_path", nil)
+  local sheet_type = base.optional_string(params, "sheet_type", "horizontal")
+  local n, e2 = base.ints(params, {
+    { "columns", { min = 1, max = 65535, optional = true } }, { "rows", { min = 1, max = 65535, optional = true } },
+    { "padding", { min = 0, max = 4096, default = 0 } }, { "inner_padding", { min = 0, max = 4096, default = 0 } },
+  })
+  if e2 then return e2 end
+  local scale, e3 = base.scale(sprite, params)
+  if e3 then return e3 end
+  local trim = base.optional_bool(params, "trim", false)
   local tag_name = base.optional_string(params, "tag", nil)
 
+  local notes = {}
   local from_frame, to_frame = 1, #sprite.frames
   if tag_name then
-    local tag = base.find_tag(sprite, tag_name)
-    if tag then
-      from_frame = tag.fromFrame.frameNumber
-      to_frame = tag.toFrame.frameNumber
+    local tag, count = base.find_named(sprite.tags, tag_name)
+    if not tag then
+      return base.error(-32001, "Tag not found: " .. tag_name, { suggestion = "Use get_tags to list the tags of the sprite" })
     end
+    if count > 1 then notes[#notes + 1] = string.format("%d tags are named '%s'; the first one was exported", count, tag_name) end
+    from_frame = tag.fromFrame.frameNumber
+    to_frame = tag.toFrame.frameNumber
   end
 
+  if sheet_type == "packed" then
+    sheet_type = "horizontal"
+    notes[#notes + 1] = "There is no packed layout: the frames are in one row"
+  end
   local frame_count = to_frame - from_frame + 1
-  local fw = sprite.width
-  local fh = sprite.height
-
-  local cols, rows_count
-  if sheet_type_str == "vertical" then
-    cols = 1
-    rows_count = frame_count
-  elseif sheet_type_str == "rows" or sheet_type_str == "columns" then
-    cols = columns or frame_count
-    rows_count = math.ceil(frame_count / cols)
+  local cols, rows
+  if sheet_type == "vertical" then
+    cols, rows = 1, frame_count
+  elseif sheet_type == "rows" or sheet_type == "columns" then
+    cols = n.columns or (n.rows and math.ceil(frame_count / n.rows)) or frame_count
+    rows = math.ceil(frame_count / cols)
+    if n.rows and rows > n.rows then
+      return base.error_invalid_params(string.format("%d frames do not fit into %d columns and %d rows", frame_count, cols, n.rows))
+    end
+    rows = n.rows or rows
   else -- horizontal
-    cols = frame_count
-    rows_count = 1
+    cols, rows = frame_count, 1
+  end
+  if (n.columns or n.rows) and (sheet_type == "horizontal" or sheet_type == "vertical") then
+    notes[#notes + 1] = "columns and rows only count with sheet_type 'rows' or 'columns'"
   end
 
-  local sheet_w = cols * fw + (cols - 1) * padding
-  local sheet_h = rows_count * fh + (rows_count - 1) * padding
+  -- Not only on Windows: file names on a Mac usually ignore upper case as well.
+  if json_path and base.fold(app.fs.normalizePath(json_path)) == base.fold(app.fs.normalizePath(path)) then
+    return base.error_invalid_params("path and json_path are the same file: " .. path)
+  end
+  local e4 = base.check_picture_type(path) or base.check_folder(path) or (json_path and base.check_writable(json_path))
+  if e4 then return e4 end
+  local sheet, e5 = base.make_sheet(sprite, from_frame, to_frame, { scale = scale, trim = trim, cols = cols, rows = rows, padding = n.padding, inner = n.inner_padding })
+  if e5 then return e5 end
+  local e6 = base.save_image(sprite, sheet.image, path)
+  if e6 then return e6 end
 
-  local sheet = Image(sheet_w, sheet_h, sprite.colorMode)
-  sheet:clear()
-
-  for i = 0, frame_count - 1 do
-    local frame_img = Image(sprite.spec)
-    frame_img:drawSprite(sprite, from_frame + i)
-    local col = i % cols
-    local row = math.floor(i / cols)
-    local dx = col * (fw + padding)
-    local dy = row * (fh + padding)
-    for y = 0, fh - 1 do
-      for x = 0, fw - 1 do
-        sheet:putPixel(dx + x, dy + y, frame_img:getPixel(x, y))
+  if json_path then
+    -- The same form as Aseprite's own sprite sheet data (array).
+    local fw, fh = base.scaled_size(sprite, scale)
+    local title = app.fs.fileTitle(sprite.filename)
+    local data = { frames = {}, meta = {
+      app = "https://www.aseprite.org/", image = base.relative_path(path, json_path), format = "RGBA8888",
+      size = { w = sheet.width, h = sheet.height }, scale = string.format("%g", scale), frameTags = {},
+    } }
+    for i, f in ipairs(sheet.frames) do
+      data.frames[i] = {
+        filename = string.format("%s %d", title, i - 1),
+        frame = { x = f.x, y = f.y, w = f.w, h = f.h },
+        rotated = false,
+        trimmed = f.w ~= fw or f.h ~= fh,
+        spriteSourceSize = { x = f.off_x, y = f.off_y, w = f.w, h = f.h },
+        sourceSize = { w = fw, h = fh },
+        duration = base.ms(sprite.frames[from_frame + i - 1]),
+      }
+    end
+    for _, tag in ipairs(sprite.tags) do
+      local a, b = math.max(tag.fromFrame.frameNumber, from_frame), math.min(tag.toFrame.frameNumber, to_frame)
+      if a <= b then
+        table.insert(data.meta.frameTags, { name = tag.name, from = a - from_frame, to = b - from_frame,
+          direction = (enum_util.ani_dir_name(tag.aniDir):gsub("ping_pong", "pingpong")) }) -- as Aseprite spells it
       end
     end
+    if #data.meta.frameTags == 0 then data.meta.frameTags = nil end
+    local ok, e7 = base.write_text_file(json_path, json.encode(data))
+    if not ok then
+      e7.error.message = e7.error.message .. " (the picture was written: " .. path .. ")"
+      return e7
+    end
   end
-
-  sheet:saveAs(path)
 
   return base.success({
     path = path,
-    sheet_type = sheet_type_str,
+    json_path = json_path,
+    sheet_type = sheet_type,
     columns = cols,
-    rows = rows_count,
+    rows = rows,
     frame_count = frame_count,
-    sheet_width = sheet_w,
-    sheet_height = sheet_h,
+    frame_width = sheet.cell_width,
+    frame_height = sheet.cell_height,
+    sheet_width = sheet.width,
+    sheet_height = sheet.height,
+    note = #notes > 0 and table.concat(notes, ". ") or nil,
   })
 end
 
@@ -3703,35 +4882,40 @@ function export_cmds.export_gif(params)
 
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
-
-  local scale = base.optional_number(params, "scale", 1)
-
-  if app.fs.filePath(path) ~= "" and not app.fs.isDirectory(app.fs.filePath(path)) then
-    app.fs.makeAllDirectories(app.fs.filePath(path))
+  local scale, e2 = base.scale(sprite, params)
+  if e2 then return e2 end
+  local note
+  if (app.fs.fileExtension(path) or ""):lower() ~= "gif" then
+    path = path .. ".gif"
+    note = "The path did not end in .gif, so it was added"
   end
+  local e3 = note and base.check_sources({ path }) or base.check_writable(path)
+  if e3 then return e3 end
 
   -- saveCopyAs() is UI-driven when a GUI is available, so GIF export pops modal
   -- "format doesn't support Layers/Tags" + "GIF Options" dialogs and the
   -- headless MCP call hangs until timeout. The command form with ui=false is
   -- non-interactive.
-  if scale ~= 1 then
-    local copy = Sprite(sprite)
-    app.sprite = copy
-    app.command.SpriteSize {
-      ui = false,
-      width = copy.width * scale,
-      height = copy.height * scale,
-      method = "nearest",
-    }
-    app.command.SaveFileCopyAs { ui = false, filename = path }
-    copy:close()
-    app.sprite = sprite
-  else
-    app.sprite = sprite
-    app.command.SaveFileCopyAs { ui = false, filename = path }
-  end
+  local copy
+  app.sprite = sprite
+  local ok, msg = pcall(function()
+    if scale ~= 1 then
+      local w, h = base.scaled_size(sprite, scale)
+      copy = Sprite(sprite)
+      app.sprite = copy
+      app.command.SpriteSize { ui = false, width = w, height = h, method = "nearest" }
+    end
+    base.without_format_alert(function()
+      app.command.SaveFileCopyAs { ui = false, filename = path }
+    end)
+  end)
+  if copy then copy:close() end
+  app.sprite = sprite
+  if not ok then return base.error(-32603, "GIF export failed: " .. tostring(msg)) end
+  local e4 = base.check_saved(path)
+  if e4 then return e4 end
 
-  return base.success({ path = path, frames = #sprite.frames })
+  return base.success({ path = path, frames = #sprite.frames, note = note })
 end
 
 function export_cmds.export_tileset(params)
@@ -3742,37 +4926,25 @@ function export_cmds.export_tileset(params)
   if e1 then return e1 end
   local path, e2 = base.require_string(params, "path")
   if e2 then return e2 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-  if not layer.isTilemap then
-    return base.error(-32001, "Layer is not a tilemap: " .. layer_name)
-  end
+  local layer, e3 = tile_util.require_tilemap(sprite, layer_name)
+  if e3 then return e3 end
 
   local tileset = layer.tileset
-  if not tileset then
-    return base.error(-32001, "No tileset found")
-  end
-
   local tw = tileset.grid.tileSize.width
   local th = tileset.grid.tileSize.height
   local count = #tileset
+  local e4 = base.check_image_size(tw * count, th)
+  if e4 then return e4 end
 
-  local out_img = Image(tw * count, th, sprite.colorMode)
+  local out_img = Image(ImageSpec { width = tw * count, height = th, colorMode = ColorMode.RGB, transparentColor = 0 })
   out_img:clear()
-
   for i = 0, count - 1 do
     local tile = tileset:getTile(i)
-    if tile then
-      for y = 0, th - 1 do
-        for x = 0, tw - 1 do
-          out_img:putPixel(i * tw + x, y, tile:getPixel(x, y))
-        end
-      end
-    end
+    if tile then out_img:drawImage(base.to_rgb(sprite, tile), Point(i * tw, 0), 255, BlendMode.SRC) end
   end
 
-  out_img:saveAs(path)
+  local e5 = base.save_image(sprite, out_img, path)
+  if e5 then return e5 end
 
   return base.success({
     path = path,
@@ -3784,6 +4956,24 @@ function export_cmds.export_tileset(params)
   })
 end
 
+-- Deletes every layer except this one and the groups it is in.
+function base.keep_layer(sprite, layer)
+  local id = layer.id
+  local function holds(x)
+    if x.id == id then return true end
+    if x.isGroup then for _, c in ipairs(x.layers) do if holds(c) then return true end end end
+    return false
+  end
+  local function prune(list)
+    local gone = {}
+    for _, x in ipairs(list) do
+      if not holds(x) then gone[#gone + 1] = x elseif x.id ~= id then prune(x.layers) end
+    end
+    for _, x in ipairs(gone) do sprite:deleteLayer(x) end
+  end
+  prune(sprite.layers)
+end
+
 function export_cmds.export_layers(params)
   local sprite, err = base.get_sprite()
   if err then return err end
@@ -3793,61 +4983,68 @@ function export_cmds.export_layers(params)
 
   local format = base.optional_string(params, "format", "png")
   local visible_only = base.optional_bool(params, "visible_only", false)
+  local ext = "." .. format
+  local e2 = base.check_picture_type("x" .. ext)
+  if e2 then return e2 end
 
-  if not app.fs.isDirectory(output_dir) then
-    app.fs.makeAllDirectories(output_dir)
-  end
-
-  local ext = format == "aseprite" and ".aseprite" or ("." .. format)
-  local multi_frame = #sprite.frames > 1
-
-  local function sanitize(n)
-    return (n:gsub('[\\/:%*%?"<>|%s]', "_"))
-  end
-
+  -- Work on a copy: the sprite of the user keeps its visibility and undo steps.
+  local copy = Sprite(sprite)
   local exported = {}
-  local original_visibility = {}
-  for _, layer in ipairs(sprite.layers) do
-    original_visibility[layer.name] = layer.isVisible
-  end
-
-  for _, layer in ipairs(sprite.layers) do
-    if layer.isGroup then goto continue end
-    if visible_only and not layer.isVisible then goto continue end
-
-    for _, l in ipairs(sprite.layers) do
-      l.isVisible = (l == layer)
+  local ok, msg = pcall(function()
+    local all, wanted = base.all_layers(copy), {}
+    for _, l in ipairs(base.all_layers(copy, visible_only)) do
+      if not l.isGroup then wanted[#wanted + 1] = l end
     end
-
-    local safe_name = sanitize(layer.name)
-    if multi_frame then
-      -- Aseprite appends the frame index on a multi-frame saveCopyAs, so the
-      -- reported single path never matched the files. Render each frame
-      -- explicitly with a deterministic name and report the real list.
-      for fi = 1, #sprite.frames do
-        local img = Image(sprite.spec)
-        img:clear()
-        img:drawSprite(sprite, fi)
-        local file_path = app.fs.joinPath(output_dir, string.format("%s_%d%s", safe_name, fi, ext))
-        img:saveAs(file_path)
-        exported[#exported + 1] = { layer = layer.name, frame = fi, path = file_path }
+    local name_of = base.file_namer(true)
+    local index_of = {}
+    for i, l in ipairs(all) do index_of[l.id] = i end
+    local last
+    for _, l in ipairs(all) do l.isVisible = l.isGroup end
+    for _, layer in ipairs(wanted) do
+      if last then last.isVisible = false end
+      layer.isVisible = true
+      last = layer
+      local stem = app.fs.joinPath(output_dir, name_of(layer.name))
+      if #copy.frames == 1 then
+        local e = base.check_sources({ stem .. ext })
+        if e then return e end
+        local files, alone
+        if ext == ".aseprite" or ext == ".ase" then
+          -- This type keeps hidden layers, so the others have to go.
+          alone = Sprite(copy)
+          base.keep_layer(alone, base.all_layers(alone)[index_of[layer.id]])
+        end
+        files, e = base.save_sprite_file(alone or copy, stem .. ext, "copy")
+        if alone then alone:close() end
+        if e then return e end
+        exported[#exported + 1] = { layer = layer.name, path = files[1] }
+      else
+        -- Render each frame explicitly with a deterministic name and report the
+        -- real list (Aseprite numbers the files in its own way).
+        local paths = {}
+        for fi = 1, #copy.frames do paths[fi] = string.format("%s_%d%s", stem, fi, ext) end
+        local e = base.check_sources(paths)
+        if e then return e end
+        for fi, file_path in ipairs(paths) do
+          e = base.save_image(copy, base.render(copy, fi), file_path)
+          if e then return e end
+          exported[#exported + 1] = { layer = layer.name, frame = fi, path = file_path }
+        end
       end
-    else
-      local file_path = app.fs.joinPath(output_dir, safe_name .. ext)
-      sprite:saveCopyAs(file_path)
-      exported[#exported + 1] = { layer = layer.name, path = file_path }
     end
-
-    ::continue::
+  end)
+  copy:close()
+  app.sprite = sprite
+  if not ok then msg = base.error(-32603, "Export failed: " .. tostring(msg)) end
+  if msg then
+    if #exported > 0 then msg.error.message = string.format("%s (%d files were exported before that)", msg.error.message, #exported) end
+    return msg
   end
 
-  for _, layer in ipairs(sprite.layers) do
-    if original_visibility[layer.name] ~= nil then
-      layer.isVisible = original_visibility[layer.name]
-    end
-  end
-
-  return base.success({ exported = exported, count = #exported })
+  return base.success({
+    exported = exported, count = #exported,
+    note = #exported == 0 and "There was no layer to export" or nil,
+  })
 end
 
 function export_cmds.export_tags_as_sheets(params)
@@ -3857,81 +5054,56 @@ function export_cmds.export_tags_as_sheets(params)
   local output_dir, e1 = base.require_string(params, "output_dir")
   if e1 then return e1 end
 
-  local sheet_type_str = base.optional_string(params, "sheet_type", "horizontal")
-  local scale = base.optional_number(params, "scale", 1)
+  local sheet_type = base.optional_string(params, "sheet_type", "horizontal")
+  local scale, e2 = base.scale(sprite, params)
+  if e2 then return e2 end
   local export_json = base.optional_bool(params, "json", false)
 
-  if not app.fs.isDirectory(output_dir) then
-    app.fs.makeAllDirectories(output_dir)
-  end
-
   local exported = {}
-  local fw = sprite.width
-  local fh = sprite.height
+  local name_of = base.file_namer()
+  local function export_tag(tag)
+    local from, to = tag.fromFrame.frameNumber, tag.toFrame.frameNumber
+    local cols, rows, column_major = base.grid_layout(sheet_type, to - from + 1)
+    local stem = name_of(tag.name)
+    local png_path = app.fs.joinPath(output_dir, stem .. ".png")
+    local json_path = export_json and app.fs.joinPath(output_dir, stem .. ".json") or nil
+    local sheet, e = base.make_sheet(sprite, from, to, { scale = scale, cols = cols, rows = rows, column_major = column_major })
+    if e then return e end
+    e = base.check_sources({ png_path }) or (json_path and base.check_writable(json_path)) or base.save_image(sprite, sheet.image, png_path)
+    if e then return e end
 
-  for _, tag in ipairs(sprite.tags) do
-    local from = tag.fromFrame.frameNumber
-    local to = tag.toFrame.frameNumber
-    local fc = to - from + 1
-
-    local cols = (sheet_type_str == "vertical") and 1 or fc
-    local rows = (sheet_type_str == "vertical") and fc or 1
-    local sw = cols * fw
-    local sh = rows * fh
-
-    local sheet = Image(sw, sh, sprite.colorMode)
-    sheet:clear()
-    local frames_meta = {}
-    for i = 0, fc - 1 do
-      local img = Image(sprite.spec)
-      img:drawSprite(sprite, from + i)
-      local dx = (sheet_type_str == "vertical") and 0 or (i * fw)
-      local dy = (sheet_type_str == "vertical") and (i * fh) or 0
-      for y = 0, fh - 1 do
-        for x = 0, fw - 1 do
-          sheet:putPixel(dx + x, dy + y, img:getPixel(x, y))
-        end
+    if json_path then
+      local frames_meta = {}
+      for i, f in ipairs(sheet.frames) do
+        frames_meta[i] = { index = i - 1, region = { x = f.x, y = f.y, w = f.w, h = f.h }, duration_ms = base.ms(sprite.frames[from + i - 1]) }
       end
-      frames_meta[#frames_meta + 1] = {
-        index = i,
-        region = { x = dx, y = dy, w = fw, h = fh },
-        duration_ms = math.floor(sprite.frames[from + i].duration * 1000),
-      }
-    end
-
-    local png_path = app.fs.joinPath(output_dir, tag.name .. ".png")
-    sheet:saveAs(png_path)
-    local entry = {
-      tag = tag.name,
-      path = png_path,
-      frames = fc,
-    }
-
-    -- Write the per-tag sheet JSON that the `json` flag advertised (was read but
-    -- never used before).
-    if export_json then
-      local meta = {
+      local ok, e3 = base.write_text_file(json_path, json.encode({
         tag = tag.name,
         sheet = png_path,
-        frame_width = fw,
-        frame_height = fh,
-        sheet_type = sheet_type_str,
+        frame_width = sheet.cell_width,
+        frame_height = sheet.cell_height,
+        scale = scale,
+        sheet_type = sheet_type,
         loop = (tag.repeats == 0),
         direction = enum_util.ani_dir_name(tag.aniDir),
         frames = frames_meta,
-      }
-      local json_path = app.fs.joinPath(output_dir, tag.name .. ".json")
-      local ok_enc, encoded = pcall(function() return json.encode(meta) end)
-      if ok_enc and encoded then
-        local okw = base.write_text_file(json_path, encoded)
-        if okw then entry.json_path = json_path end
-      end
+      }))
+      if not ok then return e3 end
     end
-
-    exported[#exported + 1] = entry
+    exported[#exported + 1] = { tag = tag.name, path = png_path, frames = to - from + 1, json_path = json_path }
+  end
+  for _, tag in ipairs(sprite.tags) do
+    local e = export_tag(tag)
+    if e then
+      if #exported > 0 then e.error.message = string.format("%s (%d of %d tags were exported before that)", e.error.message, #exported, #sprite.tags) end
+      return e
+    end
   end
 
-  return base.success({ exported = exported, count = #exported })
+  return base.success({
+    exported = exported, count = #exported,
+    note = #exported == 0 and "Nothing was exported: the sprite has no tags. Use create_tag, or export_sprite_sheet for all frames" or nil,
+  })
 end
 
 ----------------------------------------------------------------------
@@ -3959,47 +5131,15 @@ function godot_export.parse_options(params)
     return nil, base.error_invalid_params("Invalid sheet_type '" .. tostring(o.sheet_type) ..
       "' (expected horizontal, vertical, rows or columns)")
   end
-  if params.columns ~= nil then o.columns = base.to_int(params.columns) end
-  if params.rows ~= nil then o.rows = base.to_int(params.rows) end
-  if o.columns ~= nil and o.columns < 1 then
-    return nil, base.error_invalid_params("columns must be >= 1")
-  end
-  if o.rows ~= nil and o.rows < 1 then
-    return nil, base.error_invalid_params("rows must be >= 1")
-  end
-  o.scale = base.optional_number(params, "scale", 1)
-  if o.scale <= 0 or o.scale > 64 then
-    return nil, base.error_invalid_params("scale must be > 0 and <= 64")
+  local n, err = base.ints(params, { { "columns", { min = 1, max = 65535, optional = true } }, { "rows", { min = 1, max = 65535, optional = true } } })
+  if err then return nil, err end
+  o.columns, o.rows = n.columns, n.rows
+  o.scale = params.scale == nil and 1 or params.scale
+  if type(o.scale) ~= "number" or not (o.scale > 0 and o.scale <= 64) then
+    return nil, base.error_invalid_params("scale must be > 0 and <= 64, got " .. base.show(o.scale))
   end
   o.trim = base.optional_bool(params, "trim", false)
   return o, nil
-end
-
--- Grid for the sheet layout. Returns cols, rows, column_major.
---   horizontal: one row        vertical: one column
---   rows:    row-major grid, `columns` cells per row (default ceil(sqrt(n)))
---   columns: column-major grid, `rows` cells per column (default ceil(sqrt(n)))
--- (Same meaning as Aseprite's own "By Rows" / "By Columns" sheet types.)
-local function grid_layout(sheet_type, count, columns, rows)
-  count = math.max(count, 1)
-  if sheet_type == "vertical" then
-    return 1, count, false
-  elseif sheet_type == "rows" then
-    local c = math.min(columns or math.ceil(math.sqrt(count)), count)
-    return c, math.ceil(count / c), false
-  elseif sheet_type == "columns" then
-    local r = math.min(rows or math.ceil(math.sqrt(count)), count)
-    return math.ceil(count / r), r, true
-  end
-  return count, 1, false
-end
-
--- 0-based cell index -> col, row
-local function cell_pos(k, cols, rows, column_major)
-  if column_major then
-    return math.floor(k / rows), k % rows
-  end
-  return k % cols, math.floor(k / cols)
 end
 
 -- Godot's SpriteFrames has no playback direction, so tag directions are
@@ -4008,6 +5148,52 @@ end
 --   reverse           b..a
 --   ping_pong         a..b, then b-1..a+1 (the endpoints are not repeated)
 --   ping_pong_reverse b..a, then a+1..b-1
+-- A name inside a "..." string of a .tres file.
+function godot_export.quote(text)
+  return (tostring(text):gsub('\\', '\\\\'):gsub('"', '\\"'))
+end
+
+-- nil when a name or a folder inside the project stays where it belongs.
+function godot_export.check_inside(key, value)
+  if value == nil then return nil end
+  local bad = value:find('[:%*%?"<>|\0-\31\127]')
+  for part in value:gmatch("[^/\\]+") do bad = bad or part == ".." end
+  if bad or (key == "name" and not value:find("[^/\\%. ]")) then
+    return base.error_invalid_params(string.format("%s cannot be used for files: %s", key, base.show(value)))
+  end
+  return nil
+end
+
+-- The root folder of a Godot project. Returns warning, err: a folder that is
+-- not there is a typo, one without project.godot may be one.
+function godot_export.check_project(path)
+  if not app.fs.isDirectory(path) then
+    return nil, base.error(-32001, "godot_project_path is not a directory: " .. path)
+  end
+  if not app.fs.isFile(app.fs.joinPath(path, "project.godot")) then
+    return "There is no project.godot in " .. path .. ", so this may be the wrong folder: the res:// paths count from there", nil
+  end
+  return nil, nil
+end
+
+function godot_export.add_warning(result, text)
+  if not text then return end
+  result.warnings = result.warnings or {}
+  table.insert(result.warnings, 1, text)
+end
+
+-- Godot keeps one animation per name; say which ones collide. nil when none do.
+function godot_export.name_warnings(names)
+  local count, out = {}, {}
+  for _, name in ipairs(names) do
+    count[name] = (count[name] or 0) + 1
+    if count[name] == 2 then
+      out[#out + 1] = string.format("Duplicate name: more than one tag is named '%s'. Godot keeps only one animation of a name, so give the tags different names", name)
+    end
+  end
+  return #out > 0 and out or nil
+end
+
 function godot_export.frame_sequence(from, to, dir_name)
   local seq = {}
   if dir_name == "reverse" or dir_name == "ping_pong_reverse" then
@@ -4043,11 +5229,11 @@ function godot_export.build(sprite, opts, want_image)
   local cw, ch = sw, sh
 
   if need_render then
+    local too_large = base.check_image_size(sw * fc, sh)
+    if too_large then return nil, nil, too_large end
     if opts.trim then cw, ch = 1, 1 end
     for i = 1, fc do
-      local img = Image(ImageSpec { width = fw, height = fh, colorMode = ColorMode.RGB, transparentColor = 0 })
-      img:clear()
-      img:drawSprite(sprite, i)
+      local img = base.render(sprite, i)
       if sw ~= fw or sh ~= fh then
         img:resize(sw, sh)
       end
@@ -4068,11 +5254,11 @@ function godot_export.build(sprite, opts, want_image)
     end
   end
 
-  local cols, rows, column_major = grid_layout(opts.sheet_type, fc, opts.columns, opts.rows)
+  local cols, rows, column_major = base.grid_layout(opts.sheet_type, fc, opts.columns, opts.rows)
 
   local regions = {}
   for i = 1, fc do
-    local c, r = cell_pos(i - 1, cols, rows, column_major)
+    local c, r = base.cell_pos(i - 1, cols, rows, column_major)
     local b = bounds[i] or Rectangle(0, 0, sw, sh)
     local margin = nil
     if opts.trim and (b.x ~= 0 or b.y ~= 0 or b.width ~= sw or b.height ~= sh) then
@@ -4086,6 +5272,8 @@ function godot_export.build(sprite, opts, want_image)
 
   local sheet = nil
   if want_image then
+    local too_large = base.check_image_size(cols * cw, rows * ch)
+    if too_large then return nil, nil, too_large end
     sheet = Image(ImageSpec { width = cols * cw, height = rows * ch, colorMode = ColorMode.RGB, transparentColor = 0 })
     sheet:clear()
     local copy_mode = BlendMode.SRC or BlendMode.NORMAL
@@ -4223,7 +5411,7 @@ local function generate_tres(texture_res_path, anim_data)
         '{"duration": %.3f, "texture": SubResource("%s")}', dur_mult, id)
     end
 
-    local safe_name = tostring(anim.name):gsub('\\', '\\\\'):gsub('"', '\\"')
+    local safe_name = godot_export.quote(anim.name)
     anim_entries[#anim_entries + 1] = string.format(
       '{\n"frames": [%s],\n"loop": %s,\n"name": &"%s",\n"speed": %.3f\n}',
       table.concat(frames_arr, ", "),
@@ -4238,7 +5426,7 @@ local function generate_tres(texture_res_path, anim_data)
   local lines = {}
   lines[#lines + 1] = string.format('[gd_resource type="SpriteFrames" load_steps=%d format=3]', load_steps)
   lines[#lines + 1] = ''
-  lines[#lines + 1] = string.format('[ext_resource type="Texture2D" path="%s" id="%s"]', texture_res_path, tex_id)
+  lines[#lines + 1] = string.format('[ext_resource type="Texture2D" path="%s" id="%s"]', godot_export.quote(texture_res_path), tex_id)
   lines[#lines + 1] = ''
   for _, sl in ipairs(sub_lines) do
     lines[#lines + 1] = sl
@@ -4265,20 +5453,25 @@ end
 -- Returns result_table, nil  or  nil, error_response.
 function godot_export.write(sprite, opts)
   local output_dir = opts.output_dir
-  if not app.fs.isDirectory(output_dir) then
-    app.fs.makeAllDirectories(output_dir)
-  end
   local name = opts.name or godot_export.default_name(sprite)
+  local bad = godot_export.check_inside("name", name)
+  if bad then return nil, bad end
 
   local png_path = app.fs.joinPath(output_dir, name .. ".png")
   local tres_path = app.fs.joinPath(output_dir, name .. ".tres")
   local json_path = app.fs.joinPath(output_dir, name .. ".json")
-
-  local anim_data, sheet = godot_export.build(sprite, opts, true)
-  sheet:saveAs(png_path)
-  if not app.fs.isFile(png_path) then
-    return nil, base.error(-32603, "Failed to write sheet PNG: " .. png_path, { path = png_path })
+  if autosync.same_path(png_path, sprite.filename) then
+    return nil, base.error(-32602, "Nothing was exported: the sheet would overwrite " .. png_path .. ", the file this sprite was opened from",
+      { suggestion = "Give another name or output folder" })
   end
+  -- With a .tres beside it the picture is an earlier export, not a drawing.
+  local err = opts.own_name and not app.fs.isFile(tres_path) and base.check_sources({ png_path })
+  if err then return nil, err end
+
+  local anim_data, sheet, build_err = godot_export.build(sprite, opts, true)
+  if build_err then return nil, build_err end
+  err = base.check_writable(tres_path) or base.save_image(sprite, sheet, png_path)
+  if err then return nil, err end
 
   -- Texture reference: explicit res:// path > path inside the detected Godot
   -- project (project.godot found above output_dir) > fallback.
@@ -4295,18 +5488,21 @@ function godot_export.write(sprite, opts)
   local ok, werr = base.write_text_file(tres_path, generate_tres(res_path, anim_data))
   if not ok then return nil, werr end
 
-  local json_written = false
+  local json_written, json_error = false, nil
   if opts.write_json ~= false then
     local ok_json, encoded = pcall(function() return json.encode(anim_data) end)
     if ok_json and encoded then
-      json_written = base.write_text_file(json_path, encoded) and true or false
+      local jerr
+      json_written, jerr = base.write_text_file(json_path, encoded)
+      if not json_written then json_error = "The layout JSON was not written: " .. jerr.error.message end
+    else
+      json_error = "The layout JSON was not written: " .. tostring(encoded)
     end
   end
 
-  local frames_out = 0
-  for _, a in ipairs(anim_data.animations) do frames_out = frames_out + #a.frames end
-
-  return {
+  local frames_out, names = 0, {}
+  for i, a in ipairs(anim_data.animations) do frames_out = frames_out + #a.frames; names[i] = a.name end
+  local result = {
     png_path = png_path,
     json_path = json_written and json_path or nil,
     tres_path = tres_path,
@@ -4324,7 +5520,10 @@ function godot_export.write(sprite, opts)
     frame_height = anim_data.frame_height,
     scale = anim_data.scale,
     trim = anim_data.trim,
-  }, nil
+    warnings = godot_export.name_warnings(names),
+  }
+  godot_export.add_warning(result, json_error)
+  return result, nil
 end
 
 function godot_cmds.export_for_godot(params)
@@ -4338,6 +5537,7 @@ function godot_cmds.export_for_godot(params)
   if oerr then return oerr end
   opts.output_dir = output_dir
   opts.name = base.optional_string(params, "name", nil)
+  opts.own_name = opts.name == nil
   -- Explicit res:// texture path wins; otherwise detect the Godot project.
   opts.texture_path = base.optional_string(params, "texture_path", nil)
 
@@ -4360,11 +5560,8 @@ function godot_cmds.export_atlas_texture(params)
       { suggestion = "Define slices with create_slice first" })
   end
 
-  if not app.fs.isDirectory(output_dir) then
-    app.fs.makeAllDirectories(output_dir)
-  end
-
   local exported = {}
+  local name_of = base.file_namer()
   for _, slice in ipairs(sprite.slices) do
     local b = slice.bounds
     local content = string.format(
@@ -4373,11 +5570,14 @@ function godot_cmds.export_atlas_texture(params)
       '[resource]\n' ..
       'atlas = ExtResource("1_tex")\n' ..
       'region = Rect2(%d, %d, %d, %d)\n',
-      texture_path, b.x, b.y, b.width, b.height
+      godot_export.quote(texture_path), b.x, b.y, b.width, b.height
     )
-    local tres_path = app.fs.joinPath(output_dir, slice.name .. ".tres")
+    local tres_path = app.fs.joinPath(output_dir, name_of(slice.name) .. ".tres")
     local ok, werr = base.write_text_file(tres_path, content)
-    if not ok then return werr end
+    if not ok then
+      if #exported > 0 then werr.error.message = string.format("%s (%d of %d slices were exported before that)", werr.error.message, #exported, #sprite.slices) end
+      return werr
+    end
     exported[#exported + 1] = { name = slice.name, path = tres_path }
   end
 
@@ -4395,10 +5595,7 @@ function godot_cmds.export_9patch_for_godot(params)
   local texture_path, e3 = base.require_string(params, "texture_path")
   if e3 then return e3 end
 
-  local target = nil
-  for _, slice in ipairs(sprite.slices) do
-    if slice.name == slice_name then target = slice; break end
-  end
+  local target, count = base.find_named(sprite.slices, slice_name)
   if not target then
     return base.error(-32001, "Slice not found: " .. slice_name)
   end
@@ -4415,13 +5612,9 @@ function godot_cmds.export_9patch_for_godot(params)
   local margin_right = b.width - (c.x + c.width)
   local margin_bottom = b.height - (c.y + c.height)
 
-  if not app.fs.isDirectory(output_dir) then
-    app.fs.makeAllDirectories(output_dir)
-  end
-
   -- Emit a real .tscn with a configured NinePatchRect (a NinePatchRect is a
   -- node, not a resource, so a .tscn is the machine-usable output — the old
-  -- commented-out .txt was not).
+  -- commented-out .txt was not). Godot does not allow . : @ / " % in node names.
   local content = string.format(
     '[gd_scene load_steps=2 format=3]\n\n' ..
     '[ext_resource type="Texture2D" path="%s" id="1_tex"]\n\n' ..
@@ -4432,12 +5625,12 @@ function godot_cmds.export_9patch_for_godot(params)
     'patch_margin_top = %d\n' ..
     'patch_margin_right = %d\n' ..
     'patch_margin_bottom = %d\n',
-    texture_path, slice_name,
+    godot_export.quote(texture_path), (slice_name:gsub('[%.:@/"%%\\]', "_")),
     b.x, b.y, b.width, b.height,
     margin_left, margin_top, margin_right, margin_bottom
   )
 
-  local scene_path = app.fs.joinPath(output_dir, slice_name .. "_9patch.tscn")
+  local scene_path = app.fs.joinPath(output_dir, base.file_namer()(slice_name) .. "_9patch.tscn")
   local ok, werr = base.write_text_file(scene_path, content)
   if not ok then return werr end
 
@@ -4451,6 +5644,7 @@ function godot_cmds.export_9patch_for_godot(params)
       bottom = margin_bottom,
     },
     scene_path = scene_path,
+    note = count > 1 and string.format("%d slices are named '%s'; the first one was exported", count, slice_name) or nil,
   })
 end
 
@@ -4462,33 +5656,37 @@ function godot_cmds.export_tileset_for_godot(params)
   if e1 then return e1 end
   local output_dir, e2 = base.require_string(params, "output_dir")
   if e2 then return e2 end
-
-  local layer = base.find_layer(sprite, layer_name)
-  if not layer then return base.error_layer_not_found(layer_name) end
-  if not layer.isTilemap then
-    return base.error(-32001, "Layer is not a tilemap: " .. layer_name)
-  end
+  local layer, e3 = tile_util.require_tilemap(sprite, layer_name)
+  if e3 then return e3 end
 
   local tileset = layer.tileset
-  local tw = base.optional_number(params, "tile_size", tileset.grid.tileSize.width)
-  local th = tileset.grid.tileSize.height
+  local tw, th = tileset.grid.tileSize.width, tileset.grid.tileSize.height
+  -- The tiles have the size they were drawn in: another one would cut them up.
+  if params.tile_size ~= nil and (params.tile_size ~= tw or params.tile_size ~= th) then
+    return base.error_invalid_params(string.format("tile_size %s does not fit: the tiles of this layer are %dx%d pixels. Leave tile_size out", base.show(params.tile_size), tw, th))
+  end
   local count = #tileset
   local name = base.optional_string(params, "name", "tileset")
-  -- Explicit res:// texture path wins; otherwise fall back to project root.
-  local texture_res = base.optional_string(params, "texture_path", "res://" .. name .. ".png")
-
-  if not app.fs.isDirectory(output_dir) then
-    app.fs.makeAllDirectories(output_dir)
-  end
+  local e4 = godot_export.check_inside("name", name)
+  if e4 then return e4 end
 
   local img_path = app.fs.joinPath(output_dir, name .. ".png")
+  local tres_path = app.fs.joinPath(output_dir, name .. ".tres")
+  if autosync.same_path(img_path, sprite.filename) then
+    return base.error(-32602, "Nothing was exported: the atlas would overwrite " .. img_path .. ", the file this sprite was opened from")
+  end
+  -- Explicit res:// texture path > the Godot project around output_dir > its root.
+  local texture_res = base.optional_string(params, "texture_path", nil) or godot_export.res_path_for(img_path) or ("res://" .. name .. ".png")
+
   local cols = math.max(1, math.ceil(math.sqrt(count)))
   local rows = math.max(1, math.ceil(count / cols))
-  local out_img = Image(tw * cols, th * rows, sprite.colorMode)
+  local e5 = base.check_image_size(tw * cols, th * rows)
+  if e5 then return e5 end
+  local out_img = Image(ImageSpec { width = tw * cols, height = th * rows, colorMode = ColorMode.RGB, transparentColor = 0 })
   out_img:clear()
 
-  -- Tile 0 in an Aseprite tileset is the empty tile; skip it so the atlas only
-  -- holds real tiles, and record each real tile's atlas coordinate.
+  -- Record each tile's atlas coordinate. The empty tile 0 of Aseprite takes the
+  -- first cell, so tile i is at (i % columns, i / columns).
   local tile_coords = {}
   local placed = 0
   for i = 0, count - 1 do
@@ -4496,16 +5694,13 @@ function godot_cmds.export_tileset_for_godot(params)
     if tile then
       local col = placed % cols
       local row = math.floor(placed / cols)
-      for y = 0, th - 1 do
-        for x = 0, tw - 1 do
-          out_img:putPixel(col * tw + x, row * th + y, tile:getPixel(x, y))
-        end
-      end
+      out_img:drawImage(base.to_rgb(sprite, tile), Point(col * tw, row * th), 255, BlendMode.SRC)
       tile_coords[#tile_coords + 1] = { col = col, row = row }
       placed = placed + 1
     end
   end
-  out_img:saveAs(img_path)
+  local e6 = base.save_image(sprite, out_img, img_path)
+  if e6 then return e6 end
 
   -- A usable Godot 4 TileSet stores its tiles in a TileSetAtlasSource sub-
   -- resource; a bare tile_size (as emitted before) produces zero usable tiles.
@@ -4524,12 +5719,11 @@ function godot_cmds.export_tileset_for_godot(params)
     '[resource]\n' ..
     'tile_size = Vector2i(%d, %d)\n' ..
     'sources/0 = SubResource("TileSetAtlasSource_0")\n',
-    texture_res, tw, th,
+    godot_export.quote(texture_res), tw, th,
     table.concat(tile_entries, "\n"),
     tw, th
   )
 
-  local tres_path = app.fs.joinPath(output_dir, name .. ".tres")
   local ok, werr = base.write_text_file(tres_path, tres_content)
   if not ok then return werr end
 
@@ -4538,6 +5732,7 @@ function godot_cmds.export_tileset_for_godot(params)
     tres_path = tres_path,
     texture_res_path = texture_res,
     tile_count = placed,
+    atlas_columns = cols,
     tile_width = tw,
     tile_height = th,
   })
@@ -4550,7 +5745,8 @@ function godot_cmds.get_animation_data(params)
   local opts, oerr = godot_export.parse_options(params)
   if oerr then return oerr end
 
-  local data = godot_export.build(sprite, opts, false)
+  local data, _, berr = godot_export.build(sprite, opts, false)
+  if berr then return berr end
   return base.success(data)
 end
 
@@ -4568,12 +5764,15 @@ function godot_cmds.generate_spriteframes_tres(params)
 
   -- Same layout code as export_for_godot, so the regions match a sheet that
   -- export_for_godot / export_sprite_sheet produced with the same options.
-  local anim_data = godot_export.build(sprite, opts, false)
+  local anim_data, _, berr = godot_export.build(sprite, opts, false)
+  if berr then return berr end
   local tres_content = generate_tres(texture_path, anim_data)
 
   local ok, werr = base.write_text_file(output_path, tres_content)
   if not ok then return werr end
 
+  local names = {}
+  for i, a in ipairs(anim_data.animations) do names[i] = a.name end
   return base.success({
     output_path = output_path,
     animations = #anim_data.animations,
@@ -4581,6 +5780,7 @@ function godot_cmds.generate_spriteframes_tres(params)
     sheet_height = anim_data.sheet_height,
     columns = anim_data.columns,
     rows = anim_data.rows,
+    warnings = godot_export.name_warnings(names),
   })
 end
 
@@ -4604,16 +5804,24 @@ function godot_cmds.sync_to_godot_project(params)
 
   local opts, oerr = godot_export.parse_options(params)
   if oerr then return oerr end
+  local warning, e2 = godot_export.check_project(godot_path)
+  if e2 then return e2 end
+  local target_dir = base.optional_string(params, "target_dir", "assets/sprites")
+  local e3 = godot_export.check_inside("target_dir", target_dir)
+  if e3 then return e3 end
 
-  local full_dir, res_dir = godot_target(godot_path, base.optional_string(params, "target_dir", "assets/sprites"))
+  local full_dir, res_dir = godot_target(godot_path, target_dir)
   opts.output_dir = full_dir
-  opts.name = base.optional_string(params, "name", nil) or godot_export.default_name(sprite)
+  opts.name = base.optional_string(params, "name", nil)
+  opts.own_name = opts.name == nil
+  opts.name = opts.name or godot_export.default_name(sprite)
   -- Pass the correct res:// texture path so the .tres references it directly.
-  opts.texture_path = res_dir .. opts.name .. ".png"
+  opts.texture_path = res_dir .. opts.name:gsub("\\", "/") .. ".png"
 
   local result, werr = godot_export.write(sprite, opts)
   if werr then return werr end
   result.tres_texture_path = opts.texture_path
+  godot_export.add_warning(result, warning)
   return base.success(result)
 end
 
@@ -4623,46 +5831,60 @@ function godot_cmds.batch_export_for_godot(params)
 
   local opts, oerr = godot_export.parse_options(params)
   if oerr then return oerr end
+  if #app.sprites == 0 then return base.error_no_sprite() end
+  local warning, e2 = godot_export.check_project(godot_path)
+  if e2 then return e2 end
+  local target_dir = base.optional_string(params, "target_dir", "assets/sprites")
+  local e3 = godot_export.check_inside("target_dir", target_dir)
+  if e3 then return e3 end
 
-  local full_dir, res_dir = godot_target(godot_path, base.optional_string(params, "target_dir", "assets/sprites"))
-  if not app.fs.isDirectory(full_dir) then
-    app.fs.makeAllDirectories(full_dir)
-  end
+  local full_dir, res_dir = godot_target(godot_path, target_dir)
 
   -- De-duplicate output names: unsaved sprites all report filename "Sprite", so
   -- without this every unnamed sprite overwrites the same files.
-  local used_names = {}
-  local exported = {}
+  local name_of = base.file_namer()
+  local exported, failed, first_error = {}, 0, nil
   for si, sprite in ipairs(app.sprites) do
     local base_name = sprite.filename:match("([^/\\]+)%.[^./\\]+$")
     if not base_name or base_name == "" then
       base_name = "sprite" .. si
     end
-    local name = base_name
-    local suffix = 2
-    while used_names[name] do
-      name = base_name .. "_" .. suffix
-      suffix = suffix + 1
-    end
-    used_names[name] = true
+    local name = name_of(base_name)
 
     local o = {}
     for k, v in pairs(opts) do o[k] = v end
     o.output_dir = full_dir
     o.name = name
+    o.own_name = true
     o.texture_path = res_dir .. name .. ".png"
     local result, werr = godot_export.write(sprite, o)
+    if werr then
+      failed = failed + 1
+      first_error = first_error or werr
+    end
     exported[#exported + 1] = {
       sprite = sprite.filename,
       name = name,
       success = result ~= nil,
       tres_path = result and result.tres_path or nil,
       png_path = result and result.png_path or nil,
+      warnings = result and result.warnings or nil,
       error = werr and werr.error and werr.error.message or nil,
     }
   end
+  if failed == #exported then
+    if failed > 1 then
+      local lines = {}
+      for i, e in ipairs(exported) do lines[i] = string.format("%s: %s", e.name, e.error or "?") end
+      first_error = base.error(-32603, string.format("None of the %d sprites was exported.\n%s", failed, table.concat(lines, "\n")))
+    end
+    return first_error
+  end
 
-  return base.success({ exported = exported, count = #exported })
+  local result = { exported = exported, count = #exported - failed, failed = failed }
+  if failed > 0 then godot_export.add_warning(result, string.format("%d of %d sprites failed, see their error", failed, #exported)) end
+  godot_export.add_warning(result, warning)
+  return base.success(result)
 end
 
 ----------------------------------------------------------------------
@@ -4670,103 +5892,137 @@ end
 ----------------------------------------------------------------------
 local analysis_cmds = {}
 
+-- The picture of one frame (RGB): all visible layers, or one layer alone.
+function base.frame_picture(sprite, frame_number, layer)
+  if not layer then return base.render(sprite, frame_number) end
+  local out = Image(ImageSpec { width = sprite.width, height = sprite.height, colorMode = ColorMode.RGB, transparentColor = 0 })
+  out:clear()
+  local cel = layer:cel(frame_number)
+  if cel then
+    local img, pos = base.cel_pixels(sprite, layer, cel, Rectangle(0, 0, sprite.width, sprite.height))
+    if img then out:drawImage(base.to_rgb(sprite, img, layer, frame_number), Point(pos.x, pos.y), cel.opacity, BlendMode.NORMAL) end
+  end
+  return out
+end
+
+-- frame_a, frame_b (and layer) of the compare tools. Returns a, b, picture_a, picture_b, err.
+function base.compare_target(sprite, params)
+  local n, err = base.ints(params, { { "frame_a", { min = 1, max = #sprite.frames } }, { "frame_b", { min = 1, max = #sprite.frames } } })
+  if err then return nil, nil, nil, nil, err end
+  local name, layer = base.optional_string(params, "layer", nil), nil
+  if name then
+    layer = base.find_layer(sprite, name)
+    if not layer then return nil, nil, nil, nil, base.error_layer_not_found(name) end
+    if layer.isGroup then
+      return nil, nil, nil, nil, base.error_invalid_params("'" .. name .. "' is a group, which has no pixels of its own. Name a layer inside it")
+    end
+  end
+  return n.frame_a, n.frame_b, base.frame_picture(sprite, n.frame_a, layer), base.frame_picture(sprite, n.frame_b, layer), nil
+end
+
+-- Calls fn(x, y, pa, pb) for every pixel that looks different (two fully
+-- transparent ones look the same whatever color they hide). Returns the number.
+function base.each_difference(a, b, fn)
+  local count, alpha = 0, app.pixelColor.rgbaA
+  for y = 0, a.height - 1 do
+    for x = 0, a.width - 1 do
+      local pa, pb = a:getPixel(x, y), b:getPixel(x, y)
+      if pa ~= pb and (alpha(pa) > 0 or alpha(pb) > 0) then
+        count = count + 1
+        if fn then fn(x, y, pa, pb) end
+      end
+    end
+  end
+  return count
+end
+
 function analysis_cmds.get_color_stats(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
   local scope = base.optional_string(params, "scope", "sprite")
-  local palette = sprite.palettes[1]
-  local cm = sprite.colorMode
-  local color_counts = {}
+  local found, by_hex = {}, {}
   local total_pixels = 0
 
-  local function count_image(img)
+  local function count_cel(layer, cel)
+    local img = base.cel_pixels(sprite, layer, cel)
+    local known = {}
     for y = 0, img.height - 1 do
       for x = 0, img.width - 1 do
         local pv = img:getPixel(x, y)
-        local c = color_util.pixel_to_color(pv, cm, palette)
-        if c.alpha > 0 then
-          local hex = color_util.to_hex(c, false)
-          color_counts[hex] = (color_counts[hex] or 0) + 1
+        local e = known[pv]
+        if e == nil then
+          local c = color_util.of_pixel(sprite, pv, layer, cel.frameNumber)
+          e = false
+          if c.alpha > 0 then
+            local hex = color_util.to_hex(c, false)
+            e = by_hex[hex]
+            if not e then
+              e = { color = hex, count = 0 }
+              by_hex[hex] = e
+              found[#found + 1] = e
+            end
+          end
+          known[pv] = e
+        end
+        if e then
+          e.count = e.count + 1
           total_pixels = total_pixels + 1
         end
       end
     end
   end
-
-  if scope == "sprite" then
-    for _, layer in ipairs(sprite.layers) do
-      if not layer.isGroup then
-        for _, frame in ipairs(sprite.frames) do
-          local cel = layer:cel(frame.frameNumber)
-          if cel then count_image(cel.image) end
-        end
-      end
+  local function count_layer(layer)
+    if layer.isGroup then
+      for _, l in ipairs(layer.layers) do count_layer(l) end
+    else
+      for _, cel in ipairs(layer.cels) do count_cel(layer, cel) end
     end
+  end
+
+  local note
+  if scope == "sprite" then
+    for _, layer in ipairs(sprite.layers) do count_layer(layer) end
   elseif scope == "layer" then
-    local layer = app.layer
-    if layer and not layer.isGroup then
-      for _, frame in ipairs(sprite.frames) do
-        local cel = layer:cel(frame.frameNumber)
-        if cel then count_image(cel.image) end
-      end
+    if app.layer then
+      count_layer(app.layer)
+      note = "Layer: " .. app.layer.name
+    else
+      note = "There is no active layer"
     end
   else
     local cel = app.cel
-    if cel then count_image(cel.image) end
+    if cel then count_cel(cel.layer, cel) else note = "There is no cel on the active layer and frame" end
   end
 
-  local sorted = {}
-  for hex, count in pairs(color_counts) do
-    sorted[#sorted + 1] = { color = hex, count = count, percent = (count / math.max(1, total_pixels)) * 100 }
-  end
-  table.sort(sorted, function(a, b) return a.count > b.count end)
-
+  base.by_use(found)
   local top = {}
-  for i = 1, math.min(20, #sorted) do
-    top[i] = sorted[i]
+  for i = 1, math.min(20, #found) do
+    top[i] = { color = found[i].color, count = found[i].count, percent = found[i].count / total_pixels * 100 }
   end
 
   return base.success({
-    unique_colors = #sorted,
+    unique_colors = #found,
     total_pixels = total_pixels,
     top_colors = top,
     scope = scope,
+    note = note,
   })
 end
 
 function analysis_cmds.compare_frames(params)
   local sprite, err = base.get_sprite()
   if err then return err end
-
-  local fa, e1 = base.require_number(params, "frame_a")
+  local fa, fb, img_a, img_b, e1 = base.compare_target(sprite, params)
   if e1 then return e1 end
-  local fb, e2 = base.require_number(params, "frame_b")
-  if e2 then return e2 end
 
-  if fa < 1 or fa > #sprite.frames or fb < 1 or fb > #sprite.frames then
-    return base.error_invalid_params("Frame number out of range")
-  end
-
-  local img_a = Image(sprite.spec)
-  local img_b = Image(sprite.spec)
-  img_a:drawSprite(sprite, fa)
-  img_b:drawSprite(sprite, fb)
-
-  local diff_count = 0
+  local diff_count = base.each_difference(img_a, img_b)
   local total = sprite.width * sprite.height
-
-  for y = 0, sprite.height - 1 do
-    for x = 0, sprite.width - 1 do
-      if img_a:getPixel(x, y) ~= img_b:getPixel(x, y) then
-        diff_count = diff_count + 1
-      end
-    end
-  end
 
   return base.success({
     frame_a = fa,
     frame_b = fb,
+    layer = base.optional_string(params, "layer", nil),
     different_pixels = diff_count,
     total_pixels = total,
     difference_percent = (diff_count / total) * 100,
@@ -4777,57 +6033,27 @@ end
 function analysis_cmds.compare_screenshots(params)
   local sprite, err = base.get_sprite()
   if err then return err end
-
-  local fa, e1 = base.require_number(params, "frame_a")
+  local fa, fb, img_a, img_b, e1 = base.compare_target(sprite, { frame_a = params.frame_a, frame_b = params.frame_b })
   if e1 then return e1 end
-  local fb, e2 = base.require_number(params, "frame_b")
+
+  local diff_img = Image(ImageSpec { width = sprite.width, height = sprite.height, colorMode = ColorMode.RGB, transparentColor = 0 })
+  diff_img:clear()
+  local pc = app.pixelColor
+  local diff_count = base.each_difference(img_a, img_b, function(x, y, pa, pb)
+    if pc.rgbaA(pa) == 0 then
+      diff_img:putPixel(x, y, pc.rgba(0, 100, 255, 255))
+    elseif pc.rgbaA(pb) == 0 then
+      diff_img:putPixel(x, y, pc.rgba(0, 255, 100, 255))
+    else
+      diff_img:putPixel(x, y, pc.rgba(255, 50, 50, 255))
+    end
+  end)
+
+  local data, e2 = base.png_bytes(diff_img)
   if e2 then return e2 end
 
-  if fa < 1 or fa > #sprite.frames or fb < 1 or fb > #sprite.frames then
-    return base.error_invalid_params("Frame number out of range")
-  end
-
-  local img_a = Image(sprite.spec)
-  local img_b = Image(sprite.spec)
-  img_a:drawSprite(sprite, fa)
-  img_b:drawSprite(sprite, fb)
-
-  local diff_img = Image(sprite.width, sprite.height, ColorMode.RGB)
-  diff_img:clear()
-  local cm = sprite.colorMode
-  local palette = sprite.palettes[1]
-  local diff_count = 0
-
-  for y = 0, sprite.height - 1 do
-    for x = 0, sprite.width - 1 do
-      local pv_a = img_a:getPixel(x, y)
-      local pv_b = img_b:getPixel(x, y)
-      if pv_a ~= pv_b then
-        diff_count = diff_count + 1
-        local c_a = color_util.pixel_to_color(pv_a, cm, palette)
-        local c_b = color_util.pixel_to_color(pv_b, cm, palette)
-        if c_a.alpha == 0 then
-          diff_img:putPixel(x, y, app.pixelColor.rgba(0, 100, 255, 255))
-        elseif c_b.alpha == 0 then
-          diff_img:putPixel(x, y, app.pixelColor.rgba(0, 255, 100, 255))
-        else
-          diff_img:putPixel(x, y, app.pixelColor.rgba(255, 50, 50, 255))
-        end
-      end
-    end
-  end
-
-  local tmp = app.fs.tempPath .. app.fs.pathSeparator .. "mcp_diff.png"
-  diff_img:saveAs(tmp)
-  local f = io.open(tmp, "rb")
-  if not f then return base.error(-32603, "Failed to save diff image") end
-  local data = f:read("*a")
-  f:close()
-  os.remove(tmp)
-
-  local b64 = _G.MCP_BASE64
   return base.success({
-    diff_image = b64.encode(data),
+    diff_image = _G.MCP_BASE64.encode(data),
     frame_a = fa,
     frame_b = fb,
     different_pixels = diff_count,
@@ -4848,31 +6074,30 @@ function analysis_cmds.find_unused_colors(params)
 
   -- max_colors caps the number of unused entries returned. A default 256-colour
   -- palette on a tiny sprite otherwise returns ~255 identical entries.
-  local max_colors = base.to_int(base.optional_number(params, "max_colors", 64))
-  if max_colors < 1 then max_colors = 1 end
+  local max_colors, e1 = base.int(params, "max_colors", { min = 1, default = 64 })
+  if e1 then return e1 end
 
   local palette = sprite.palettes[1]
-  local used = {}
-
-  for _, layer in ipairs(sprite.layers) do
-    if not layer.isGroup then
-      for _, frame in ipairs(sprite.frames) do
-        local cel = layer:cel(frame.frameNumber)
-        if cel then
-          for y = 0, cel.image.height - 1 do
-            for x = 0, cel.image.width - 1 do
-              used[cel.image:getPixel(x, y)] = true
-            end
-          end
-        end
-      end
+  -- The transparent entry is no color one could remove.
+  local used = { [sprite.transparentColor] = true }
+  local function scan(img)
+    for y = 0, img.height - 1 do
+      for x = 0, img.width - 1 do used[img:getPixel(x, y)] = true end
     end
+  end
+  for _, layer in ipairs(base.all_layers(sprite)) do
+    if not layer.isGroup and not layer.isTilemap then
+      for _, cel in ipairs(base.unique_cels(layer)) do scan(cel.image) end
+    end
+  end
+  for _, tileset in ipairs(sprite.tilesets) do
+    for i = 1, #tileset - 1 do scan(tileset:getTile(i)) end
   end
 
   -- Collapse duplicate palette entries by hex so a padded palette full of the
   -- same colour does not produce a wall of identical rows.
   local unused = {}
-  local total_unused = 0
+  local total_unused, distinct = 0, 0
   local seen_hex = {}
   for i = 0, #palette - 1 do
     if not used[i] then
@@ -4880,6 +6105,7 @@ function analysis_cmds.find_unused_colors(params)
       local hex = color_util.to_hex(palette:getColor(i))
       if not seen_hex[hex] then
         seen_hex[hex] = true
+        distinct = distinct + 1
         if #unused < max_colors then
           unused[#unused + 1] = { index = i, color = hex }
         end
@@ -4891,8 +6117,9 @@ function analysis_cmds.find_unused_colors(params)
     unused_colors = unused,
     unused_count = #unused,
     total_unused = total_unused,
-    truncated = total_unused > #unused,
+    truncated = distinct > #unused,
     palette_size = #palette,
+    note = total_unused > distinct and string.format("%d unused entries repeat a color that is listed already", total_unused - distinct) or nil,
   })
 end
 
@@ -4900,61 +6127,66 @@ function analysis_cmds.get_sprite_bounds(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local palette = sprite.palettes[1]
-  local cm = sprite.colorMode
+  local layer_name = base.optional_string(params, "layer", nil)
+  local frame_num, e1 = base.int(params, "frame", { min = 1, max = #sprite.frames, optional = true })
+  if e1 then return e1 end
+
+  local layers = {}
+  if layer_name then
+    local l = base.find_layer(sprite, layer_name)
+    if not l then return base.error_layer_not_found(layer_name) end
+    layers = l.isGroup and base.all_layers(l) or { l }
+  else
+    -- What can be seen: not in hidden layers, not with an opacity of 0.
+    local function walk(list)
+      for _, l in ipairs(list) do
+        if l.isVisible and (l.opacity or 255) > 0 then
+          if l.isGroup then walk(l.layers) else layers[#layers + 1] = l end
+        end
+      end
+    end
+    walk(sprite.layers)
+  end
 
   local min_x, min_y = sprite.width, sprite.height
   local max_x, max_y = -1, -1
-
-  local layer_name = base.optional_string(params, "layer", nil)
-  local frame_num = base.optional_number(params, "frame", nil)
-
-  local function scan_image(img, ox, oy)
-    for y = 0, img.height - 1 do
-      for x = 0, img.width - 1 do
-        local pv = img:getPixel(x, y)
-        local c = color_util.pixel_to_color(pv, cm, palette)
-        if c.alpha > 0 then
-          local gx, gy = ox + x, oy + y
-          if gx < min_x then min_x = gx end
-          if gy < min_y then min_y = gy end
-          if gx > max_x then max_x = gx end
-          if gy > max_y then max_y = gy end
+  local outside = false
+  for _, layer in ipairs(layers) do
+    local cels = {}
+    if not layer.isGroup then
+      -- With a palette per frame the same image can look different.
+      cels = frame_num and { layer:cel(frame_num) } or #sprite.palettes > 1 and layer.cels or base.unique_cels(layer)
+    end
+    for _, cel in ipairs(cels) do
+      local img, pos = base.cel_pixels(sprite, layer, cel)
+      local known = {}
+      for y = 0, (not layer_name and cel.opacity == 0) and -1 or img.height - 1 do
+        for x = 0, img.width - 1 do
+          local pv = img:getPixel(x, y)
+          local drawn = known[pv]
+          if drawn == nil then
+            drawn = color_util.of_pixel(sprite, pv, layer, cel.frameNumber).alpha > 0
+            known[pv] = drawn
+          end
+          if drawn then
+            local gx, gy = pos.x + x, pos.y + y
+            if geometry.in_bounds(gx, gy, sprite) then
+              if gx < min_x then min_x = gx end
+              if gy < min_y then min_y = gy end
+              if gx > max_x then max_x = gx end
+              if gy > max_y then max_y = gy end
+            else
+              outside = true
+            end
+          end
         end
       end
     end
   end
 
-  local layers = {}
-  if layer_name then
-    local l = base.find_layer(sprite, layer_name)
-    if l then layers[1] = l end
-  else
-    for _, l in ipairs(sprite.layers) do
-      if not l.isGroup and l.isVisible then
-        layers[#layers + 1] = l
-      end
-    end
-  end
-
-  local frames = {}
-  if frame_num then
-    frames[1] = sprite.frames[frame_num]
-  else
-    frames = sprite.frames
-  end
-
-  for _, layer in ipairs(layers) do
-    for _, frame in ipairs(frames) do
-      local cel = layer:cel(frame.frameNumber)
-      if cel then
-        scan_image(cel.image, cel.position.x, cel.position.y)
-      end
-    end
-  end
-
+  local note = outside and "There are also pixels outside the canvas, which are not counted" or nil
   if max_x < 0 then
-    return base.success({ empty = true })
+    return base.success({ empty = true, note = note })
   end
 
   return base.success({
@@ -4963,6 +6195,7 @@ function analysis_cmds.get_sprite_bounds(params)
     width = max_x - min_x + 1,
     height = max_y - min_y + 1,
     empty = false,
+    note = note,
   })
 end
 
@@ -4972,15 +6205,8 @@ function analysis_cmds.validate_animation(params)
 
   local issues = {}
 
-  for i, frame in ipairs(sprite.frames) do
-    local has_content = false
-    for _, layer in ipairs(sprite.layers) do
-      if not layer.isGroup and layer.isVisible then
-        local cel = layer:cel(frame.frameNumber)
-        if cel then has_content = true; break end
-      end
-    end
-    if not has_content then
+  for i = 1, #sprite.frames do
+    if base.render(sprite, i):isEmpty() then
       issues[#issues + 1] = {
         type = "empty_frame",
         frame = i,
@@ -5028,6 +6254,7 @@ function analysis_cmds.validate_animation(params)
     valid = #issues == 0,
     issue_count = #issues,
     issues = issues,
+    note = #sprite.tags == 0 and #sprite.frames > 1 and "The sprite has no animation tags, so exports will have one animation with all frames" or nil,
   })
 end
 
@@ -5035,6 +6262,69 @@ end
 -- Editor Commands
 ----------------------------------------------------------------------
 local editor_cmds = {}
+
+-- A copy of a Lua value that JSON can hold. A table that contains itself makes
+-- Aseprite's json.encode crash the whole program; other values it cannot hold
+-- would get lost or leave the caller without an answer.
+function base.for_json(v, parents, depth)
+  local kind = type(v)
+  if kind == "nil" or kind == "boolean" then return v end
+  if kind == "string" then
+    if utf8.len(v) then return v end
+    return (v:gsub("[\128-\255]", "\239\191\189"))
+  end
+  if kind == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return tostring(v) end
+    return v
+  end
+  if kind ~= "table" then
+    local ok, text = pcall(tostring, v)
+    return ok and base.for_json(text) or "<" .. kind .. ">"
+  end
+  parents, depth = parents or {}, (depth or 0) + 1
+  if parents[v] then return "<a table that contains itself>" end
+  if depth > 60 then return "<nested too deeply>" end
+  parents[v] = true
+  -- A list has the keys 1 to n and no others (#v alone does not tell).
+  local keys, last, list = 0, 0, true
+  for k in pairs(v) do
+    keys = keys + 1
+    if math.type(k) == "integer" and k >= 1 then last = math.max(last, k) else list = false end
+  end
+  local out = {}
+  if list and last == keys then
+    for i = 1, keys do out[i] = base.for_json(v[i], parents, depth) end
+  else
+    -- 1 and "1" are two keys in Lua but one in JSON: the text keeps its name.
+    local others = {}
+    for k, x in pairs(v) do
+      local name = type(k) == "string" and base.for_json(k)
+      if name and out[name] == nil then out[name] = base.for_json(x, parents, depth) else others[#others + 1] = k end
+    end
+    for _, k in ipairs(others) do
+      local name = base.for_json(tostring(k))
+      if out[name] ~= nil then name = "[" .. name .. "]" end
+      while out[name] ~= nil do name = name .. "'" end
+      out[name] = base.for_json(v[k], parents, depth)
+    end
+  end
+  parents[v] = nil
+  return out
+end
+
+-- Runs Undo/Redo up to `steps` times and returns how many really happened.
+function base.history(sprite, params, command, left)
+  local steps, err = base.int(params, "steps", { min = 1, max = 10000, default = 1 })
+  if err then return nil, err end
+  local done = 0
+  for _ = 1, steps do
+    local ok, before = pcall(function() return sprite.undoHistory[left] end)
+    if ok and before and before < 1 then break end
+    app.command[command]()
+    done = done + 1
+  end
+  return done, nil
+end
 
 function editor_cmds.execute_script(params)
   local code, err = base.require_string(params, "code")
@@ -5045,17 +6335,32 @@ function editor_cmds.execute_script(params)
     return base.error(-32603, "Lua compile error: " .. tostring(load_err))
   end
 
-  local ok, result = pcall(fn)
-  if not ok then
-    return base.error(-32603, "Lua runtime error: " .. tostring(result))
+  local out = table.pack(pcall(fn))
+  local result = out[2]
+  if not out[1] then
+    local text = base.for_json(result)
+    if type(text) == "table" then text = json.encode(text) end
+    return base.error(-32603, "Lua runtime error: " .. tostring(text))
   end
 
-  if result ~= nil then
-    if type(result) == "table" then
-      return base.success(result)
-    else
-      return base.success({ result = tostring(result) })
+  while out.n > 2 and out[out.n] == nil do out.n = out.n - 1 end
+  if out.n > 2 then
+    local all = {}
+    for i = 2, out.n do
+      local v = out[i]
+      if v == nil then v = "nil" elseif type(v) ~= "table" then v = tostring(v) end
+      all[i - 1] = base.for_json(v)
     end
+    if type(result) == "table" and all[1][1] == nil and all[1].more_results == nil then
+      -- The fields of a table stay where they are for a single value.
+      all[1].more_results = table.move(all, 2, #all, 1, {})
+      return base.success(all[1])
+    end
+    return base.success({ result = all[1], results = all })
+  end
+  if type(result) == "table" then return base.success(base.for_json(result)) end
+  if result ~= nil then
+    return base.success({ result = base.for_json(tostring(result)) })
   end
 
   return base.success({ executed = true })
@@ -5064,25 +6369,17 @@ end
 function editor_cmds.undo(params)
   local sprite, err = base.get_sprite()
   if err then return err end
-
-  local steps = base.optional_number(params, "steps", 1)
-  for i = 1, steps do
-    app.command.Undo()
-  end
-
-  return base.success({ undone = steps })
+  local done, e1 = base.history(sprite, params, "Undo", "undoSteps")
+  if e1 then return e1 end
+  return base.success({ undone = done, note = done == 0 and "There was nothing to undo" or nil })
 end
 
 function editor_cmds.redo(params)
   local sprite, err = base.get_sprite()
   if err then return err end
-
-  local steps = base.optional_number(params, "steps", 1)
-  for i = 1, steps do
-    app.command.Redo()
-  end
-
-  return base.success({ redone = steps })
+  local done, e1 = base.history(sprite, params, "Redo", "redoSteps")
+  if e1 then return e1 end
+  return base.success({ redone = done, note = done == 0 and "There was nothing to redo" or nil })
 end
 
 ----------------------------------------------------------------------
@@ -5091,20 +6388,17 @@ end
 local template_cmds = {}
 
 function template_cmds.create_character_template(params)
-  local size = base.optional_number(params, "size", 32)
-  local frames = base.optional_number(params, "frames", 4)
+  local size, err = base.int(params, "size", { min = 1, max = 512, default = 32 })
+  if err then return err end
   local animations = params.animations
 
-  local sprite = Sprite(size, size, ColorMode.RGB)
-  if not sprite then
-    return base.error(-32603, "Failed to create sprite")
-  end
-
   local anim_defs
-  if animations and #animations > 0 then
+  if base.is_array(animations) and #animations > 0 then
     anim_defs = {}
     for i = 1, #animations do
-      anim_defs[i] = { name = animations[i].name or ("anim_" .. i), frames = animations[i].frames or 4 }
+      local frames, e = base.int(animations[i], "frames", { min = 1, max = 1000, default = 4 })
+      if e then return base.error_invalid_params(string.format("animation %d: %s", i, e.error.message)) end
+      anim_defs[i] = { name = animations[i].name or ("anim_" .. i), frames = frames }
     end
   else
     anim_defs = {
@@ -5117,6 +6411,14 @@ function template_cmds.create_character_template(params)
   local total_frames = 0
   for _, ad in ipairs(anim_defs) do
     total_frames = total_frames + ad.frames
+  end
+  if total_frames > 1000 then
+    return base.error_invalid_params(string.format("%d frames are too many for a template (at most 1000)", total_frames))
+  end
+
+  local sprite = Sprite(size, size, ColorMode.RGB)
+  if not sprite then
+    return base.error(-32603, "Failed to create sprite")
   end
 
   app.transaction("Create Character Template", function()
@@ -5134,14 +6436,8 @@ function template_cmds.create_character_template(params)
     shadow_layer.opacity = 128
     shadow_layer.stackIndex = 1
 
-    for i = 2, total_frames do
-      sprite:newFrame(sprite.frames[1])
-      for _, layer in ipairs(sprite.layers) do
-        if not layer.isGroup then
-          local cel = layer:cel(i)
-          if cel then sprite:deleteCel(cel) end
-        end
-      end
+    for _ = 2, total_frames do
+      sprite:newEmptyFrame(#sprite.frames + 1)
     end
 
     local frame_offset = 1
@@ -5167,19 +6463,27 @@ function template_cmds.create_character_template(params)
 
   return base.success({
     size = size,
-    total_frames = total_frames,
-    layers = { "shadow", "outline", "body", "effects" },
+    total_frames = #sprite.frames,
+    layers = base.layer_names(sprite),
     animations = tag_info,
   })
 end
 
 function template_cmds.create_tileset_template(params)
-  local tile_size = base.optional_number(params, "tile_size", 16)
-  local columns = base.optional_number(params, "columns", 8)
-  local rows = base.optional_number(params, "rows", 8)
+  local n, err = base.ints(params, {
+    { "tile_size", { min = 1, max = 4096, default = 16 } }, { "columns", { min = 1, max = 65535, default = 8 } }, { "rows", { min = 1, max = 65535, default = 8 } },
+  })
+  if err then return err end
+  local tile_size, columns, rows = n.tile_size, n.columns, n.rows
 
   local width = tile_size * columns
   local height = tile_size * rows
+  if width > 65535 or height > 65535 then
+    return base.error_invalid_params(string.format("%d x %d tiles of %d pixels make a canvas of %dx%d, more than Aseprite can hold (65535 per side)",
+      columns, rows, tile_size, width, height))
+  end
+  local err2 = base.check_canvas(width, height)
+  if err2 then return err2 end
 
   local sprite = Sprite(width, height, ColorMode.RGB)
   if not sprite then
@@ -5195,35 +6499,20 @@ function template_cmds.create_tileset_template(params)
     grid_layer.opacity = 60
 
     local grid_color = app.pixelColor.rgba(255, 255, 255, 80)
-    local cel = grid_layer:cel(1)
-    if not cel then
-      local img = Image(width, height, ColorMode.RGB)
-      img:clear()
-      cel = sprite:newCel(grid_layer, 1, img, Point(0, 0))
-    end
-
-    local img = cel.image
-    for col = 1, columns - 1 do
-      local x = col * tile_size
-      for y = 0, height - 1 do
-        img:putPixel(x, y, grid_color)
-      end
-    end
-    for row = 1, rows - 1 do
-      local y = row * tile_size
-      for x = 0, width - 1 do
-        img:putPixel(x, y, grid_color)
-      end
-    end
+    local img = Image(width, height, ColorMode.RGB)
+    img:clear()
+    for col = 1, columns - 1 do img:clear(Rectangle(col * tile_size, 0, 1, height), grid_color) end
+    for row = 1, rows - 1 do img:clear(Rectangle(0, row * tile_size, width, 1), grid_color) end
+    sprite:newCel(grid_layer, 1, img, Point(0, 0))
   end)
 
   return base.success({
     tile_size = tile_size,
     columns = columns,
     rows = rows,
-    width = width,
-    height = height,
-    layers = { "tiles", "grid" },
+    width = sprite.width,
+    height = sprite.height,
+    layers = base.layer_names(sprite),
   })
 end
 
@@ -5281,97 +6570,143 @@ function advanced_cmds.interpolate_frames(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local from_frame, e1 = base.require_number(params, "from_frame")
+  local from_frame, to_frame, e1 = base.frame_range(sprite, params, 2)
   if e1 then return e1 end
-  local to_frame, e2 = base.require_number(params, "to_frame")
+  local steps, e2 = base.int(params, "steps", { min = 1, max = 100, default = 1 })
   if e2 then return e2 end
-  local steps = base.optional_number(params, "steps", 1)
-
-  if from_frame < 1 or to_frame > #sprite.frames or from_frame >= to_frame then
-    return base.error_invalid_params("Invalid frame range")
-  end
-  if steps < 1 then
-    return base.error_invalid_params("Steps must be >= 1")
+  if (to_frame - from_frame) * steps > 1000 then
+    return base.error_invalid_params(string.format("This would add %d frames (at most 1000)", (to_frame - from_frame) * steps))
   end
 
-  local frames_added = 0
+  local pc = app.pixelColor
+  -- The colours in between, weighted by their opacity: something that fades
+  -- out keeps its colour and does not get darker.
+  -- oa, ob: the opacity of the two cels. The new cel gets the one in between,
+  -- so the pixel only has to make up the difference.
+  local function mix(a, b, t, oa, ob)
+    local wa, wb = a.alpha * oa * (1 - t), b.alpha * ob * t
+    local sum = wa + wb
+    local between = oa * (1 - t) + ob * t
+    local alpha = between > 0 and math.min(255, math.floor(sum / between + 0.5)) or 0
+    if alpha == 0 then return Color { r = 0, g = 0, b = 0, a = 0 } end
+    local function part(x, y) return math.floor((x * wa + y * wb) / sum + 0.5) end
+    return Color { r = part(a.red, b.red), g = part(a.green, b.green), b = part(a.blue, b.blue), a = alpha }
+  end
+  local clear = Color { r = 0, g = 0, b = 0, a = 0 }
 
+  local function blend(layer, cel_a, cel_b, t, oa, ob, a, b)
+    local ia, ib = cel_a and cel_a.image, cel_b and cel_b.image
+    local pa, pb = cel_a and cel_a.position, cel_b and cel_b.position
+    local r
+    if cel_a then r = Rectangle(pa.x, pa.y, ia.width, ia.height) end
+    if cel_b then local q = Rectangle(pb.x, pb.y, ib.width, ib.height); r = r and r:union(q) or q end
+    local out = base.new_image(sprite, r.width, r.height)
+    local known = {}
+    local function at(img, pos, x, y)
+      if not img then return -1 end
+      x, y = x - pos.x, y - pos.y
+      if x < 0 or y < 0 or x >= img.width or y >= img.height then return -1 end
+      return img:getPixel(x, y)
+    end
+    for y = r.y, r.y + r.height - 1 do
+      for x = r.x, r.x + r.width - 1 do
+        local va, vb = at(ia, pa, x, y), at(ib, pb, x, y)
+        local row = known[va]
+        if not row then row = {}; known[va] = row end
+        local pv = row[vb]
+        if not pv then
+          local ca = va >= 0 and color_util.of_pixel(sprite, va, layer, a) or clear
+          local cb = vb >= 0 and color_util.of_pixel(sprite, vb, layer, b) or clear
+          -- With one cel only it fades as a whole, through its opacity.
+          if not cel_a then pv = vb elseif not cel_b then pv = va
+          else pv = color_util.to_pixel(sprite, mix(ca, cb, t, oa, ob), layer, a) end
+          row[vb] = pv
+        end
+        out:putPixel(x - r.x, y - r.y, pv)
+      end
+    end
+    return out, Point(r.x, r.y)
+  end
+
+  if sprite.colorMode == ColorMode.INDEXED and #sprite.palettes > 1 then
+    return base.error_invalid_params("The palette of this indexed sprite changes from frame to frame, so there is no palette for the colors in between. Nothing was added. Change the sprite to RGB first")
+  end
+  local pixels, largest, where = 0, 0, ""
+  for a = from_frame, to_frame - 1 do
+    for _, layer in ipairs(base.all_layers(sprite)) do
+      if layer.isTilemap then
+        -- Each new frame gets a copy of the map: 4 bytes a cell, as for a pixel.
+        local cel_a, cel_b = layer:cel(a), layer:cel(a + 1)
+        local cells = math.max(cel_a and cel_a.image.width * cel_a.image.height or 0, cel_b and cel_b.image.width * cel_b.image.height or 0)
+        pixels = pixels + cells * steps
+        if cells > largest then
+          largest = cells
+          where = string.format("%d cells on layer '%s' between frames %d and %d", cells, layer.name, a, a + 1)
+        end
+      elseif not layer.isGroup then
+        local cel_a, cel_b = layer:cel(a), layer:cel(a + 1)
+        local r = cel_a and cel_b and cel_a.bounds:union(cel_b.bounds) or cel_a and cel_a.bounds or cel_b and cel_b.bounds
+        if r then
+          if r.width > 65535 or r.height > 65535 then
+            return base.error_invalid_params(string.format("The cels on layer '%s' in frames %d and %d lie too far apart: a picture over both would have %dx%d pixels, and 65535 is the most. Nothing was added",
+              layer.name, a, a + 1, r.width, r.height))
+          end
+          pixels = pixels + r.width * r.height * steps
+          if r.width * r.height > largest then
+            largest = r.width * r.height
+            where = string.format("%dx%d on layer '%s' between frames %d and %d", r.width, r.height, layer.name, a, a + 1)
+          end
+        end
+      end
+    end
+  end
+  if pixels > base.MAX_PIXELS then
+    return base.error_invalid_params(string.format("The new frames would have %.0f million pixels, which is too many (the largest picture: %s). Nothing was added. Use fewer steps or frames",
+      pixels / 1e6, where))
+  end
+
+  local frames_added, tilemaps = 0, false
   app.transaction("Interpolate Frames", function()
-    local pair_count = to_frame - from_frame
-    local insert_offset = 0
-
-    for pair = 0, pair_count - 1 do
-      local src_a_idx = from_frame + pair + insert_offset
-      local src_b_idx = src_a_idx + 1
-
-      for s = 1, steps do
-        local t = s / (steps + 1)
-        local new_frame_idx = src_a_idx + s
-        sprite:newEmptyFrame(new_frame_idx)
+    -- From the back, so that the numbers of the frames before stay as they are.
+    for a = to_frame - 1, from_frame, -1 do
+      for _ = 1, steps do
+        sprite:newEmptyFrame(a + 1)
         frames_added = frames_added + 1
-
-        for _, layer in ipairs(sprite.layers) do
-          if not layer.isGroup then
-            local cel_a = layer:cel(src_a_idx)
-            local cel_b = layer:cel(src_b_idx + steps)
-
-            if cel_a and cel_b then
-              local img_a = cel_a.image
-              local img_b = cel_b.image
-              local w = sprite.width
-              local h = sprite.height
-
-              local blended = Image(sprite.spec)
-              blended:clear()
-
-              local cm = sprite.colorMode
-              local palette = sprite.palettes[1]
-
-              for y = 0, h - 1 do
-                for x = 0, w - 1 do
-                  local lx_a = x - cel_a.position.x
-                  local ly_a = y - cel_a.position.y
-                  local lx_b = x - cel_b.position.x
-                  local ly_b = y - cel_b.position.y
-
-                  local ca, cb
-                  if lx_a >= 0 and ly_a >= 0 and lx_a < img_a.width and ly_a < img_a.height then
-                    ca = color_util.pixel_to_color(img_a:getPixel(lx_a, ly_a), cm, palette)
-                  else
-                    ca = Color(0, 0, 0, 0)
-                  end
-                  if lx_b >= 0 and ly_b >= 0 and lx_b < img_b.width and ly_b < img_b.height then
-                    cb = color_util.pixel_to_color(img_b:getPixel(lx_b, ly_b), cm, palette)
-                  else
-                    cb = Color(0, 0, 0, 0)
-                  end
-
-                  local r = math.floor(ca.red + (cb.red - ca.red) * t + 0.5)
-                  local g = math.floor(ca.green + (cb.green - ca.green) * t + 0.5)
-                  local b = math.floor(ca.blue + (cb.blue - ca.blue) * t + 0.5)
-                  local a = math.floor(ca.alpha + (cb.alpha - ca.alpha) * t + 0.5)
-
-                  if a > 0 then
-                    local mixed = Color(r, g, b, a)
-                    local pv = color_util.color_to_pixel(mixed, cm, palette)
-                    blended:putPixel(x, y, pv)
-                  end
-                end
-              end
-
-              sprite:newCel(layer, new_frame_idx, blended, Point(0, 0))
+      end
+      local b = a + steps + 1
+      for _, layer in ipairs(base.all_layers(sprite)) do
+        local cel_a = not layer.isGroup and layer:cel(a) or nil
+        local cel_b = not layer.isGroup and layer:cel(b) or nil
+        if cel_a or cel_b then
+          for s = 1, steps do
+            local t = s / (steps + 1)
+            if layer.isTilemap then
+              -- Tile numbers have nothing in between: keep the nearer frame.
+              tilemaps = true
+              local near = cel_a
+              if t > 0.5 then near = cel_b end
+              if near then sprite:newCel(layer, a + s, near.image, near.position).opacity = near.opacity end
+            else
+              local oa, ob = cel_a and cel_a.opacity or 0, cel_b and cel_b.opacity or 0
+              local img, pos = blend(layer, cel_a, cel_b, t, oa, ob, a, b)
+              local cel = sprite:newCel(layer, a + s, img, pos)
+              if not layer.isBackground then cel.opacity = math.floor(oa + (ob - oa) * t + 0.5) end
             end
           end
         end
       end
-
-      insert_offset = insert_offset + steps
     end
   end)
 
+  local notes = {}
+  if tilemaps then notes[1] = "Tilemap layers were copied from the nearer frame, because tiles cannot be mixed" end
+  if sprite.colorMode == ColorMode.INDEXED then
+    notes[#notes + 1] = "Colors in between were set to the nearest one in the palette of this indexed sprite"
+  end
   return base.success({
     frames_added = frames_added,
     total_frames = #sprite.frames,
+    note = #notes > 0 and table.concat(notes, ". ") or nil,
   })
 end
 
@@ -5381,103 +6716,81 @@ function advanced_cmds.draw_symmetry(params)
   if err then return err end
 
   local pixels = params.pixels
-  if not pixels or #pixels == 0 then
+  if not base.is_array(pixels) or #pixels == 0 then
     return base.error_invalid_params("Missing required parameter: pixels (array of {x,y,color})")
   end
 
   local mode = base.optional_string(params, "mode", "horizontal")
-  local layer = app.layer
-  local frame = app.frame
+  local layer, frame, e1 = base.pixel_target(sprite, params)
+  if e1 then return e1 end
 
-  if not layer or layer.isGroup then
-    return base.error(-32000, "No valid active layer")
+  -- Where a pixel at v lands: the axis lies on the edge in front of the pixel
+  -- with its number; x.5 is the middle of a pixel. The default is the middle of
+  -- the canvas, also for an odd size.
+  local axis = params.axis
+  if axis ~= nil and (type(axis) ~= "number" or axis ~= axis or math.abs(axis) > 65535) then
+    return base.error_invalid_params("axis must be a number from -65535 to 65535, got " .. base.show(axis))
   end
+  local sum_x = axis and math.floor(2 * axis + 0.5) or sprite.width
+  local sum_y = axis and math.floor(2 * axis + 0.5) or sprite.height
 
-  local cel = layer:cel(frame.frameNumber)
-  if not cel then
-    local img = Image(sprite.spec)
-    img:clear()
-    cel = sprite:newCel(layer, frame, img, Point(0, 0))
-  end
-
-  local w = sprite.width
-  local h = sprite.height
-  local axis_x = base.optional_number(params, "axis", nil)
-  local axis_y = base.optional_number(params, "axis", nil)
-  if not axis_x then axis_x = math.floor(w / 2) end
-  if not axis_y then axis_y = math.floor(h / 2) end
-
-  local cm = sprite.colorMode
-  local palette = sprite.palettes[1]
-  local pixels_drawn = 0
-
-  -- Collect every target point (source + mirrors) so the cel can be grown once
-  -- to cover them all; otherwise mirrored writes outside the cel are dropped.
-  local writes = {}
+  -- Every target point (source + mirrors) inside the canvas, once.
+  local writes, order, outside, known = {}, {}, 0, {}
+  local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
   local function add_write(x, y, pv)
-    writes[#writes + 1] = { x = base.to_int(x), y = base.to_int(y), pv = pv }
+    if not geometry.in_bounds(x, y, sprite) then outside = outside + 1 return end
+    local key = y * sprite.width + x
+    if not writes[key] then order[#order + 1] = key end
+    writes[key] = { x, y, pv }
+    minx, miny, maxx, maxy = math.min(minx, x), math.min(miny, y), math.max(maxx, x), math.max(maxy, y)
   end
   for i = 1, #pixels do
     local p = pixels[i]
-    if p and p.x and p.y and p.color then
-      local color = color_util.from_hex(p.color)
-      local pv = color_util.color_to_pixel(color, cm, palette)
-      local x, y = base.to_int(p.x), base.to_int(p.y)
-      add_write(x, y, pv)
-      if mode == "horizontal" or mode == "both" then
-        add_write(2 * axis_x - x - 1, y, pv)
-      end
-      if mode == "vertical" or mode == "both" then
-        add_write(x, 2 * axis_y - y - 1, pv)
-      end
-      if mode == "both" then
-        add_write(2 * axis_x - x - 1, 2 * axis_y - y - 1, pv)
-      end
+    local n, e = base.ints(p, { { "x", coord = true }, { "y", coord = true } })
+    if e then return base.error_invalid_params(string.format("pixel %d: %s", i, e.error.message)) end
+    local pv = known[p.color]
+    if not pv then
+      local c, e2 = base.color(p, "color")
+      if e2 then return base.error_invalid_params(string.format("pixel %d: %s", i, e2.error.message)) end
+      pv = color_util.to_pixel(sprite, c, layer)
+      known[p.color] = pv
     end
+    local mx, my = sum_x - n.x - 1, sum_y - n.y - 1
+    if mode == "both" then add_write(mx, my, pv) end
+    if mode == "horizontal" or mode == "both" then add_write(mx, n.y, pv) end
+    if mode == "vertical" or mode == "both" then add_write(n.x, my, pv) end
+    add_write(n.x, n.y, pv)
+  end
+  if #order == 0 then
+    return base.error_invalid_params(string.format("All pixels and their mirror images are outside the canvas (%dx%d)", sprite.width, sprite.height))
   end
 
-  app.transaction("Draw Symmetry", function()
-    if #writes > 0 then
-      local minx, miny, maxx, maxy = writes[1].x, writes[1].y, writes[1].x, writes[1].y
-      for _, wpt in ipairs(writes) do
-        if wpt.x < minx then minx = wpt.x end
-        if wpt.y < miny then miny = wpt.y end
-        if wpt.x > maxx then maxx = wpt.x end
-        if wpt.y > maxy then maxy = wpt.y end
-      end
-      grow_cel_to_include(sprite, cel, minx, miny, maxx - minx + 1, maxy - miny + 1)
-      local img = cel.image
-      local ox, oy = cel.position.x, cel.position.y
-      for _, wpt in ipairs(writes) do
-        local lx, ly = wpt.x - ox, wpt.y - oy
-        if lx >= 0 and ly >= 0 and lx < img.width and ly < img.height then
-          img:putPixel(lx, ly, wpt.pv)
-          pixels_drawn = pixels_drawn + 1
-        end
-      end
+  base.edit_cel(sprite, layer, frame.frameNumber, Rectangle(minx, miny, maxx - minx + 1, maxy - miny + 1), "Draw Symmetry", function(img, ox, oy)
+    for _, key in ipairs(order) do
+      local w = writes[key]
+      img:putPixel(w[1] - ox, w[2] - oy, w[3])
     end
   end)
 
-  return base.success({ pixels_drawn = pixels_drawn })
+  return base.success({ pixels_drawn = #order, pixels_outside_canvas = outside > 0 and outside or nil })
 end
 
 -- 3. generate_color_ramp
 function advanced_cmds.generate_color_ramp(params)
-  local base_hex, e1 = base.require_string(params, "base_color")
+  local bc, e1 = base.color(params, "base_color")
   if e1 then return e1 end
-
-  local steps = base.to_int(base.optional_number(params, "steps", 5))
+  local total, e2 = base.int(params, "steps", { min = 2, max = 256, default = 5 })
+  if e2 then return e2 end
   local hue_shift = base.optional_number(params, "hue_shift", 0)
   local set_pal = base.optional_bool(params, "set_palette", false)
+  local sprite = app.sprite
+  if set_pal and not sprite then return base.error_no_sprite() end
 
-  local bc = color_util.from_hex(base_hex)
   local bh, bs_val, bl = rgb_to_hsl(bc.red, bc.green, bc.blue)
 
   local colors = {}
   -- `steps` is the total number of colours returned (shadow side + base +
   -- highlight side), so the count matches the requested value.
-  local total = math.max(2, steps)
-
   for i = 0, total - 1 do
     local frac = i / (total - 1)
     local l_val, h_val
@@ -5503,21 +6816,15 @@ function advanced_cmds.generate_color_ramp(params)
   end
 
   if set_pal then
-    local sprite = app.sprite
-    if sprite then
-      app.transaction("Set Color Ramp Palette", function()
-        local pal = sprite.palettes[1]
-        pal:resize(#colors)
-        for i = 1, #colors do
-          pal:setColor(i - 1, color_util.from_hex(colors[i]))
-        end
-      end)
-    end
+    local list = {}
+    for i, hex in ipairs(colors) do list[i] = color_util.parse(hex) end
+    base.set_palette(sprite, list, "Set Color Ramp Palette")
   end
 
   return base.success({
     colors = colors,
     count = #colors,
+    note = set_pal and base.index_note(sprite) or nil,
   })
 end
 
@@ -5527,61 +6834,40 @@ function advanced_cmds.get_animation_preview(params)
   if err then return err end
 
   local scale = base.optional_number(params, "scale", 1)
-  local max_frames = base.optional_number(params, "max_frames", 30)
+  if not (scale > 0 and scale <= 64) then return base.error_invalid_params("scale must be above 0 and at most 64, got " .. base.show(scale)) end
+  local max_frames, e1 = base.int(params, "max_frames", { min = 1, default = 30 })
+  if e1 then return e1 end
 
   local frame_count = math.min(#sprite.frames, max_frames)
-  local fw = sprite.width
-  local fh = sprite.height
-  local scaled_w = math.floor(fw * scale)
-  local scaled_h = math.floor(fh * scale)
+  local scaled_w = math.max(1, math.floor(sprite.width * scale))
+  local scaled_h = math.max(1, math.floor(sprite.height * scale))
   local strip_w = scaled_w * frame_count
+  if strip_w > 65535 or scaled_h > 65535 or strip_w * scaled_h > 64 * 1024 * 1024 then
+    return base.error_invalid_params(string.format("The preview would be %dx%d pixels. Use a smaller scale or max_frames", strip_w, scaled_h))
+  end
 
-  local strip = Image(strip_w, scaled_h, sprite.colorMode)
+  local strip = Image(ImageSpec { width = strip_w, height = scaled_h, colorMode = ColorMode.RGB, transparentColor = 0 })
   strip:clear()
-
-  for i = 1, frame_count do
-    local flat = Image(sprite.spec)
-    flat:drawSprite(sprite, i)
-
-    if scale ~= 1 then
-      flat:resize(scaled_w, scaled_h)
-    end
-
-    for y = 0, scaled_h - 1 do
-      for x = 0, scaled_w - 1 do
-        local pv = flat:getPixel(x, y)
-        strip:putPixel((i - 1) * scaled_w + x, y, pv)
-      end
-    end
-  end
-
-  local tmp = app.fs.tempPath .. app.fs.pathSeparator .. "mcp_anim_strip.png"
-  strip:saveAs(tmp)
-  local f = io.open(tmp, "rb")
-  if not f then
-    return base.error(-32603, "Failed to save animation strip")
-  end
-  local data = f:read("*a")
-  f:close()
-  os.remove(tmp)
-
-  local b64 = _G.MCP_BASE64
-
   local frame_meta = {}
   for i = 1, frame_count do
-    frame_meta[i] = {
-      index = i,
-      duration_ms = math.floor(sprite.frames[i].duration * 1000),
-    }
+    local flat = base.render(sprite, i)
+    if scaled_w ~= flat.width or scaled_h ~= flat.height then flat:resize(scaled_w, scaled_h) end
+    strip:drawImage(flat, Point((i - 1) * scaled_w, 0), 255, BlendMode.SRC)
+    frame_meta[i] = { index = i, duration_ms = base.ms(sprite.frames[i]) }
   end
 
+  local data, e2 = base.png_bytes(strip)
+  if e2 then return e2 end
+
   return base.success({
-    image = b64.encode(data),
+    image = _G.MCP_BASE64.encode(data),
     frame_count = frame_count,
+    total_frames = #sprite.frames,
     frame_width = scaled_w,
     frame_height = scaled_h,
     strip_width = strip_w,
     frames = frame_meta,
+    note = frame_count < #sprite.frames and string.format("Only the first %d of %d frames are shown; raise max_frames for more", frame_count, #sprite.frames) or nil,
   })
 end
 
@@ -5598,51 +6884,46 @@ function advanced_cmds.flip_sprite(params)
     return base.error_invalid_params("direction must be 'horizontal' or 'vertical'")
   end
 
-  local function flip_image(img, dir)
-    local w, h = img.width, img.height
-    local clone = img:clone()
-    for y = 0, h - 1 do
-      for x = 0, w - 1 do
-        if dir == "horizontal" then
-          img:putPixel(x, y, clone:getPixel(w - 1 - x, y))
-        else
-          img:putPixel(x, y, clone:getPixel(x, h - 1 - y))
-        end
+  -- "cel" turns the cel round where it is; "frame" and "sprite" mirror the
+  -- whole canvas.
+  local cels = {}
+  if scope == "cel" then
+    if not app.cel then return base.error(-32001, "There is no cel on the active layer and frame") end
+    cels = { app.cel }
+  else
+    for _, layer in ipairs(base.all_layers(sprite)) do
+      if not layer.isGroup then
+        if scope == "frame" then cels[#cels + 1] = layer:cel(app.frame.frameNumber)
+        else for _, c in ipairs(base.unique_cels(layer)) do cels[#cels + 1] = c end end
+      end
+    end
+  end
+  if #cels == 0 then return base.error(-32001, "There is nothing to flip") end
+  if scope ~= "cel" then
+    for _, cel in ipairs(cels) do
+      local b = cel.bounds
+      local at = direction == "horizontal" and sprite.width - b.x - b.width or sprite.height - b.y - b.height
+      if not cel.layer.isBackground and (at < base.CEL_RANGE.min or at > base.CEL_RANGE.max) then
+        return base.error_invalid_params(string.format("This would move the cel of '%s' in frame %d to %d, and an .aseprite file only holds positions from %d to %d. Nothing was flipped",
+          cel.layer.name, cel.frameNumber, at, base.CEL_RANGE.min, base.CEL_RANGE.max))
       end
     end
   end
 
+  local left_out = 0
   app.transaction("Flip " .. scope .. " " .. direction, function()
-    if scope == "cel" then
-      local cel = app.cel
-      if cel then
-        flip_image(cel.image, direction)
-      end
-    elseif scope == "frame" then
-      local frame_num = app.frame.frameNumber
-      for _, layer in ipairs(sprite.layers) do
-        if not layer.isGroup then
-          local cel = layer:cel(frame_num)
-          if cel then
-            flip_image(cel.image, direction)
-          end
-        end
-      end
-    else -- sprite
-      for _, layer in ipairs(sprite.layers) do
-        if not layer.isGroup then
-          for fi = 1, #sprite.frames do
-            local cel = layer:cel(fi)
-            if cel then
-              flip_image(cel.image, direction)
-            end
-          end
-        end
-      end
+    for _, cel in ipairs(cels) do
+      if not base.flip_cel(sprite, cel, direction, scope == "cel") then left_out = left_out + 1 end
     end
   end)
+  if left_out == #cels then
+    return base.error_invalid_params("Nothing was flipped: the tilemap does not fit its tile grid on the other side of the canvas")
+  end
 
-  return base.success({ direction = direction, scope = scope })
+  return base.success({
+    direction = direction, scope = scope, cels_flipped = #cels - left_out,
+    note = left_out > 0 and string.format("%d tilemap cels were left out: they do not fit their tile grid on the other side of the canvas", left_out) or nil,
+  })
 end
 
 -- 6. rotate_sprite
@@ -5656,54 +6937,28 @@ function advanced_cmds.rotate_sprite(params)
   if angle ~= 90 and angle ~= 180 and angle ~= 270 then
     return base.error_invalid_params("angle must be 90, 180, or 270")
   end
-
-  app.transaction("Rotate Sprite " .. angle, function()
-    local old_w = sprite.width
-    local old_h = sprite.height
-
-    if angle == 90 or angle == 270 then
-      sprite:resize(old_h, old_w)
+  for _, layer in ipairs(base.all_layers(sprite)) do
+    if layer.isTilemap and #layer.cels > 0 then
+      return base.error_invalid_params("'" .. layer.name .. "' is a tilemap layer, whose tiles cannot be rotated. Nothing was changed")
     end
+  end
 
-    for _, layer in ipairs(sprite.layers) do
-      if not layer.isGroup then
-        for fi = 1, #sprite.frames do
-          local cel = layer:cel(fi)
-          if cel then
-            local img = cel.image
-            local iw, ih = img.width, img.height
-            local clone = img:clone()
-            local new_w, new_h
-
-            if angle == 180 then
-              new_w, new_h = iw, ih
-            else
-              new_w, new_h = ih, iw
-            end
-
-            local new_img = Image(new_w, new_h, sprite.colorMode)
-            new_img:clear()
-
-            for y = 0, ih - 1 do
-              for x = 0, iw - 1 do
-                local pv = clone:getPixel(x, y)
-                if angle == 90 then
-                  new_img:putPixel(ih - 1 - y, x, pv)
-                elseif angle == 180 then
-                  new_img:putPixel(iw - 1 - x, ih - 1 - y, pv)
-                elseif angle == 270 then
-                  new_img:putPixel(y, iw - 1 - x, pv)
-                end
-              end
-            end
-
-            sprite:deleteCel(cel)
-            sprite:newCel(layer, fi, new_img, Point(0, 0))
-          end
-        end
-      end
+  local w, h = sprite.width, sprite.height
+  local turned = math.tointeger(angle)
+  for _, cel in ipairs(sprite.cels) do
+    local b = cel.bounds
+    local left, below = w - b.x - b.width, h - b.y - b.height
+    local x = turned == 90 and below or turned == 180 and left or b.y
+    local y = turned == 90 and b.x or turned == 180 and below or left
+    if not cel.layer.isBackground and (math.min(x, y) < base.CEL_RANGE.min or math.max(x, y) > base.CEL_RANGE.max) then
+      return base.error_invalid_params(string.format("This would move the cel of '%s' in frame %d to %d,%d, and an .aseprite file only holds positions from %d to %d. Nothing was rotated",
+        cel.layer.name, cel.frameNumber, x, y, base.CEL_RANGE.min, base.CEL_RANGE.max))
     end
-  end)
+  end
+  app.command.Rotate { ui = false, target = "canvas", angle = turned == 270 and "-90" or tostring(turned) }
+  if turned ~= 180 and (sprite.width ~= h or sprite.height ~= w) then
+    return base.error(-32603, "Aseprite did not rotate the sprite")
+  end
 
   return base.success({
     angle = angle,
@@ -5717,46 +6972,77 @@ function advanced_cmds.shift_cel(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local dx, e1 = base.require_number(params, "dx")
+  local n, e1 = base.ints(params, { { "dx", { min = -65535, max = 65535 } }, { "dy", { min = -65535, max = 65535 } } })
   if e1 then return e1 end
-  local dy, e2 = base.require_number(params, "dy")
-  if e2 then return e2 end
   local wrap = base.optional_bool(params, "wrap", false)
 
-  local layer, e3 = base.get_target_layer(sprite, params)
-  if e3 then return e3 end
-  local frame, e4 = base.get_target_frame(sprite, params)
-  if e4 then return e4 end
+  local layer, frame, e2 = base.pixel_target(sprite, params)
+  if e2 then return e2 end
 
   local cel = layer:cel(frame.frameNumber)
   if not cel then
     return base.error(-32000, "No cel at this layer/frame")
   end
 
-  app.transaction("Shift Cel", function()
-    local img = cel.image
-    local w, h = img.width, img.height
-    local clone = img:clone()
-    img:clear()
+  if not wrap and not layer.isBackground then
+    local x, y = cel.position.x + n.dx, cel.position.y + n.dy
+    local lo, hi = base.CEL_RANGE.min, base.CEL_RANGE.max
+    if x < lo or x > hi or y < lo or y > hi then
+      return base.error_invalid_params(string.format("This would move the cel to %d,%d, and an .aseprite file only holds positions from %d to %d. Nothing was moved", x, y, lo, hi))
+    end
+  end
 
-    for y = 0, h - 1 do
-      for x = 0, w - 1 do
-        local sx, sy
-        if wrap then
-          sx = ((x - dx) % w + w) % w
-          sy = ((y - dy) % h + h) % h
+  local w, h = sprite.width, sprite.height
+  local note
+  app.transaction("Shift Cel", function()
+    if not wrap and not layer.isBackground then
+      -- The cel moves; what leaves the canvas is hidden, not lost.
+      cel.position = Point(cel.position.x + n.dx, cel.position.y + n.dy)
+      return
+    end
+    -- The part of the cel that is on the canvas.
+    local function visible()
+      local old = base.new_image(sprite, w, h)
+      old:drawImage(cel.image, cel.position, 255, BlendMode.SRC)
+      return old
+    end
+    local img, ox, oy
+    if wrap then
+      local content = cel.image:shrinkBounds()
+      if not content.isEmpty then
+        local pic, px, py
+        if content.width <= w and content.height <= h then
+          -- Also what hangs over the edge now goes round to the other side.
+          pic = Image(cel.image, content)
+          px, py = cel.position.x + content.x, cel.position.y + content.y
         else
-          sx = x - dx
-          sy = y - dy
+          pic, px, py = visible(), 0, 0
+          note = "The cel was larger than the canvas: only the part that was visible went round, the rest is gone (undo brings it back)"
         end
-        if sx >= 0 and sy >= 0 and sx < w and sy < h then
-          img:putPixel(x, y, clone:getPixel(sx, sy))
+        local x, y = (px + n.dx) % w, (py + n.dy) % h
+        -- As large as needed: the whole width only when the picture is split.
+        local iw, ih
+        ox, iw = math.min(x, base.CEL_RANGE.max), pic.width
+        if layer.isBackground or x + iw > w then ox, iw = 0, w else iw = x + iw - ox end
+        oy, ih = math.min(y, base.CEL_RANGE.max), pic.height
+        if layer.isBackground or y + ih > h then oy, ih = 0, h else ih = y + ih - oy end
+        img = base.new_image(sprite, iw, ih)
+        for _, at in ipairs { Point(x, y), Point(x - w, y), Point(x, y - h), Point(x - w, y - h) } do
+          -- Not SRC: the clear rest of one copy must not wipe out another.
+          img:drawImage(pic, Point(at.x - ox, at.y - oy), 255, BlendMode.NORMAL)
         end
       end
+    else
+      ox, oy, img = 0, 0, base.new_image(sprite, w, h)
+      img:clear(color_util.to_pixel(sprite, app.bgColor, layer))
+      img:drawImage(visible(), Point(n.dx, n.dy), 255, BlendMode.SRC)
     end
+    if not img then return end -- nothing to see in it
+    cel.image = img
+    if cel.position.x ~= ox or cel.position.y ~= oy then cel.position = Point(ox, oy) end
   end)
 
-  return base.success({ dx = dx, dy = dy, wrap = wrap })
+  return base.success({ dx = n.dx, dy = n.dy, wrap = wrap, note = note })
 end
 
 -- 8. apply_dither
@@ -5764,32 +7050,22 @@ function advanced_cmds.apply_dither(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local color_a_hex, e1 = base.require_string(params, "color_a")
+  local ca, e1 = base.color(params, "color_a")
   if e1 then return e1 end
-  local color_b_hex, e2 = base.require_string(params, "color_b")
+  local cb, e2 = base.color(params, "color_b")
   if e2 then return e2 end
   local pattern = base.optional_string(params, "pattern", "checker")
-  local x, e3 = base.require_number(params, "x")
+  local n, e3 = base.ints(params, { { "x", coord = true }, { "y", coord = true }, { "width", { min = 1, max = 65535 } }, { "height", { min = 1, max = 65535 } } })
   if e3 then return e3 end
-  local y, e4 = base.require_number(params, "y")
+  local layer, frame, e4 = base.pixel_target(sprite, params)
   if e4 then return e4 end
-  local w, e5 = base.require_number(params, "width")
-  if e5 then return e5 end
-  local h, e6 = base.require_number(params, "height")
-  if e6 then return e6 end
+  local area = geometry.clamp_rect(Rectangle(n.x, n.y, n.width, n.height), sprite)
+  if area.width < 1 or area.height < 1 then
+    return base.error_invalid_params(string.format("This area is completely outside the canvas (%dx%d)", sprite.width, sprite.height))
+  end
 
-  local cel, _, _, e7 = get_target_image(sprite, params)
-  if e7 then return e7 end
-
-  local ca = color_util.from_hex(color_a_hex)
-  local cb = color_util.from_hex(color_b_hex)
-  local cm = sprite.colorMode
-  local palette = sprite.palettes[1]
-  local pv_a = color_util.color_to_pixel(ca, cm, palette)
-  local pv_b = color_util.color_to_pixel(cb, cm, palette)
-
-  local img = cel.image
-  local ox, oy = cel.position.x, cel.position.y
+  local pv_a = color_util.to_pixel(sprite, ca, layer)
+  local pv_b = color_util.to_pixel(sprite, cb, layer)
 
   -- Bayer matrices
   local bayer2 = { {0, 2}, {3, 1} }
@@ -5800,39 +7076,32 @@ function advanced_cmds.apply_dither(params)
     {15, 7, 13, 5},
   }
 
-  app.transaction("Apply Dither", function()
-    for py = y, y + h - 1 do
-      for px = x, x + w - 1 do
+  base.edit_cel(sprite, layer, frame.frameNumber, area, "Apply Dither", function(img, ox, oy)
+    for py = area.y, area.y + area.height - 1 do
+      for px = area.x, area.x + area.width - 1 do
         local use_a = true
 
         if pattern == "checker" then
           use_a = ((px + py) % 2 == 0)
         elseif pattern == "bayer2" then
-          local bx = px % 2
-          local by = py % 2
-          use_a = (bayer2[by + 1][bx + 1] < 2)
+          use_a = (bayer2[py % 2 + 1][px % 2 + 1] < 2)
         elseif pattern == "bayer4" then
-          local bx = px % 4
-          local by = py % 4
-          use_a = (bayer4[by + 1][bx + 1] < 8)
+          use_a = (bayer4[py % 4 + 1][px % 4 + 1] < 8)
         elseif pattern == "horizontal" then
           use_a = (py % 2 == 0)
         elseif pattern == "vertical" then
           use_a = (px % 2 == 0)
         end
-
-        local lx = px - ox
-        local ly = py - oy
-        if lx >= 0 and ly >= 0 and lx < img.width and ly < img.height then
-          img:putPixel(lx, ly, use_a and pv_a or pv_b)
-        end
+        img:putPixel(px - ox, py - oy, use_a and pv_a or pv_b)
       end
     end
   end)
 
   return base.success({
     pattern = pattern,
-    area = { x = x, y = y, width = w, height = h },
+    area = { x = area.x, y = area.y, width = area.width, height = area.height },
+    drawn_color_a = color_util.drawn_as(sprite, ca, layer),
+    drawn_color_b = color_util.drawn_as(sprite, cb, layer),
   })
 end
 
@@ -5843,31 +7112,27 @@ function advanced_cmds.load_reference_image(params)
 
   local path, e1 = base.require_string(params, "path")
   if e1 then return e1 end
-  local opacity = base.optional_number(params, "opacity", 128)
+  local opacity, e2 = base.int(params, "opacity", { min = 0, max = 255, default = 128 })
+  if e2 then return e2 end
   local name = base.optional_string(params, "name", "Reference")
 
-  local ref_img = Image { fromFile = path }
-  if not ref_img then
-    return base.error(-32603, "Failed to load image: " .. path)
-  end
-
-  local img_w = ref_img.width
-  local img_h = ref_img.height
+  local rgb, e3 = base.load_rgb(path)
+  if e3 then return e3 end
 
   app.transaction("Load Reference Image", function()
     local ref_layer = sprite:newLayer()
     ref_layer.name = name
     ref_layer.opacity = opacity
+    sprite:newCel(ref_layer, 1, base.from_rgb(sprite, rgb, ref_layer, 1), Point(0, 0))
     ref_layer.isEditable = false
-    ref_layer.stackIndex = 1
-
-    sprite:newCel(ref_layer, 1, ref_img, Point(0, 0))
+    ref_layer.stackIndex = sprite.layers[1].isBackground and 2 or 1
   end)
 
   return base.success({
     layer_name = name,
-    image_width = img_w,
-    image_height = img_h,
+    image_width = rgb.width,
+    image_height = rgb.height,
+    note = #sprite.frames > 1 and "The picture is on frame 1 only" or nil,
   })
 end
 
@@ -5876,75 +7141,56 @@ function advanced_cmds.generate_animation_player_tres(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local texture_path, e1 = base.require_string(params, "texture_path")
+  local _, e1 = base.require_string(params, "texture_path")
   if e1 then return e1 end
   local output_path, e2 = base.require_string(params, "output_path")
   if e2 then return e2 end
-  local sheet_type = base.optional_string(params, "sheet_type", "horizontal")
   local property_path = base.optional_string(params, "property_path", "frame")
 
   local animations = {}
-  local frame_count = #sprite.frames
-
   if #sprite.tags > 0 then
     for _, tag in ipairs(sprite.tags) do
-      local anim = {
+      animations[#animations + 1] = {
         name = tag.name,
-        from = tag.fromFrame.frameNumber,
-        to = tag.toFrame.frameNumber,
+        -- Reverse and ping-pong are written out, as in the SpriteFrames export.
+        frames = godot_export.frame_sequence(tag.fromFrame.frameNumber, tag.toFrame.frameNumber, enum_util.ani_dir_name(tag.aniDir)),
         loop = (tag.repeats == 0),
       }
-      animations[#animations + 1] = anim
     end
   else
-    animations[1] = {
-      name = "default",
-      from = 1,
-      to = frame_count,
-      loop = true,
-    }
+    animations[1] = { name = "default", frames = godot_export.frame_sequence(1, #sprite.frames, "forward"), loop = true }
   end
+  local quote = godot_export.quote
 
   -- Build .tres content. The tracks animate ".:frame", so the Texture2D is
   -- never referenced — the ext_resource is dropped (texture_path is accepted
   -- for backward compatibility but intentionally unused).
   local lines = {}
-  local anim_count = #animations
   -- load_steps = N sub_resources + 1 (the resource itself)
-  lines[#lines + 1] = string.format('[gd_resource type="AnimationLibrary" load_steps=%d format=3]', anim_count + 1)
+  lines[#lines + 1] = string.format('[gd_resource type="AnimationLibrary" load_steps=%d format=3]', #animations + 1)
   lines[#lines + 1] = ""
 
-  local anim_names = {}
+  local anim_names, data_entries = {}, {}
   for ai, anim in ipairs(animations) do
     local res_id = tostring(ai + 1)
-    lines[#lines + 1] = string.format('[sub_resource type="Animation" id="%s"]', res_id)
-    lines[#lines + 1] = string.format('resource_name = "%s"', anim.name)
-
-    local anim_frames = anim.to - anim.from + 1
-    local total_dur = 0
-    for fi = anim.from, anim.to do
-      total_dur = total_dur + sprite.frames[fi].duration
-    end
-    lines[#lines + 1] = string.format('length = %.3f', total_dur)
-    if anim.loop then
-      lines[#lines + 1] = 'loop_mode = 1'
-    end
-
-    lines[#lines + 1] = 'tracks/0/type = "value"'
-    lines[#lines + 1] = string.format('tracks/0/path = NodePath(".:%s")', property_path)
-    lines[#lines + 1] = 'tracks/0/interp = 1'
-
-    local times = {}
-    local values = {}
-    local transitions = {}
+    local times, values, transitions = {}, {}, {}
     local t = 0
-    for fi = anim.from, anim.to do
+    for _, fi in ipairs(anim.frames) do
       times[#times + 1] = string.format("%.3f", t)
       values[#values + 1] = tostring(fi - 1)
       transitions[#transitions + 1] = "1.0"
       t = t + sprite.frames[fi].duration
     end
+    lines[#lines + 1] = string.format('[sub_resource type="Animation" id="%s"]', res_id)
+    lines[#lines + 1] = 'resource_name = "' .. quote(anim.name) .. '"'
+    lines[#lines + 1] = string.format('length = %.3f', t)
+    if anim.loop then
+      lines[#lines + 1] = 'loop_mode = 1'
+    end
 
+    lines[#lines + 1] = 'tracks/0/type = "value"'
+    lines[#lines + 1] = 'tracks/0/path = NodePath(".:' .. quote(property_path) .. '")'
+    lines[#lines + 1] = 'tracks/0/interp = 1'
     lines[#lines + 1] = string.format('tracks/0/keys = {"times": PackedFloat32Array(%s), "transitions": PackedFloat32Array(%s), "update": 1, "values": [%s]}',
       table.concat(times, ", "),
       table.concat(transitions, ", "),
@@ -5952,16 +7198,12 @@ function advanced_cmds.generate_animation_player_tres(params)
     lines[#lines + 1] = ""
 
     anim_names[#anim_names + 1] = anim.name
+    data_entries[#data_entries + 1] = '&"' .. quote(anim.name) .. '": SubResource("' .. res_id .. '")'
   end
 
   -- Emit a SINGLE merged _data dictionary. The previous code wrote one
   -- `_data = {...}` line per animation; the parser applies them in order, so
   -- only the last animation survived.
-  local data_entries = {}
-  for ai, anim in ipairs(animations) do
-    local res_id = tostring(ai + 1)
-    data_entries[#data_entries + 1] = string.format('&"%s": SubResource("%s")', anim.name, res_id)
-  end
   lines[#lines + 1] = '[resource]'
   lines[#lines + 1] = '_data = {' .. table.concat(data_entries, ", ") .. '}'
 
@@ -5973,6 +7215,7 @@ function advanced_cmds.generate_animation_player_tres(params)
   return base.success({
     output_path = output_path,
     animations = anim_names,
+    warnings = godot_export.name_warnings(anim_names),
   })
 end
 
@@ -5981,7 +7224,8 @@ function advanced_cmds.define_autotile_rules(params)
   local sprite, err = base.get_sprite()
   if err then return err end
 
-  local tile_size, e1 = base.require_number(params, "tile_size")
+  local tile_size, e1 = base.int(params, "tile_size", { min = 1, max = math.min(sprite.width, sprite.height),
+    hint = string.format("The sprite is %dx%d", sprite.width, sprite.height) })
   if e1 then return e1 end
   local tile_type, e2 = base.require_string(params, "type")
   if e2 then return e2 end
@@ -5994,36 +7238,17 @@ function advanced_cmds.define_autotile_rules(params)
   local rows = math.floor(sprite.height / tile_size)
   local tile_count = cols * rows
 
-  -- Build autotile metadata
+  -- One rule per tile of the set (47 for blob, else 16), in reading order.
+  local wanted = tile_type == "blob47" and 47 or 16
   local rules = {}
-  if tile_type == "blob47" then
-    -- Blob/marching squares 47-tile layout: each tile maps to a bitmask
-    for i = 0, math.min(tile_count, 47) - 1 do
-      rules[#rules + 1] = {
-        index = i,
-        col = i % cols,
-        row = math.floor(i / cols),
-        bitmask = i,
-      }
-    end
-  elseif tile_type == "minimal16" then
-    for i = 0, math.min(tile_count, 16) - 1 do
-      rules[#rules + 1] = {
-        index = i,
-        col = i % cols,
-        row = math.floor(i / cols),
-        bitmask = i,
-      }
-    end
-  elseif tile_type == "wang" then
-    for i = 0, math.min(tile_count, 16) - 1 do
-      rules[#rules + 1] = {
-        index = i,
-        col = i % cols,
-        row = math.floor(i / cols),
-        edge_mask = i,
-      }
-    end
+  for i = 0, math.min(tile_count, wanted) - 1 do
+    rules[#rules + 1] = {
+      index = i,
+      col = i % cols,
+      row = math.floor(i / cols),
+      bitmask = tile_type ~= "wang" and i or nil,
+      edge_mask = tile_type == "wang" and i or nil,
+    }
   end
 
   -- Store as sprite user data (JSON in sprite.data)
@@ -6037,6 +7262,17 @@ function advanced_cmds.define_autotile_rules(params)
   }
   local metadata_json = json.encode(metadata)
 
+  -- The user data is one text: anything else in it is lost, so hand it back.
+  local old = sprite.data
+  if old == "" then old = nil end
+  if old then
+    local ok, decoded = pcall(json.decode, old)
+    if ok and decoded ~= nil and type(decoded) ~= "string" and type(decoded) ~= "number" then
+      local ok2, kind = pcall(function() return decoded.autotile_type end)
+      if ok2 and kind ~= nil then old = nil end
+    end
+  end
+
   app.transaction("Define Autotile Rules", function()
     sprite.data = metadata_json
   end)
@@ -6045,6 +7281,9 @@ function advanced_cmds.define_autotile_rules(params)
     type = tile_type,
     tile_count = tile_count,
     tile_size = tile_size,
+    rule_count = #rules,
+    replaced_user_data = old,
+    note = #rules < wanted and string.format("The sprite has only %d tiles, but %s needs %d", tile_count, tile_type, wanted) or nil,
   })
 end
 
@@ -6192,18 +7431,15 @@ function advanced_cmds.set_lospec_palette(params)
     return base.error_invalid_params("Unknown palette: " .. name .. ". Available: " .. table.concat(available, ", "))
   end
 
-  app.transaction("Set Lospec Palette: " .. name, function()
-    local pal = sprite.palettes[1]
-    pal:resize(#pal_colors)
-    for i = 1, #pal_colors do
-      pal:setColor(i - 1, color_util.from_hex(pal_colors[i]))
-    end
-  end)
+  local list = {}
+  for i, hex in ipairs(pal_colors) do list[i] = color_util.parse(hex) end
+  base.set_palette(sprite, list, "Set Lospec Palette: " .. name)
 
   return base.success({
     name = name,
     size = #pal_colors,
     colors = pal_colors,
+    note = base.index_note(sprite),
   })
 end
 
@@ -6211,81 +7447,80 @@ end
 function advanced_cmds.copy_between_sprites(params)
   local src_layer_name, e3 = base.require_string(params, "source_layer")
   if e3 then return e3 end
-  local tgt_layer_name = base.optional_string(params, "target_layer", nil)
-  local frame_num = base.optional_number(params, "frame", 1)
+  local tgt_layer_name = base.optional_string(params, "target_layer", nil) or src_layer_name
 
   -- Prefer stable ids (source_id/target_id); fall back to filenames.
-  local src_sprite, tgt_sprite
-  if params.source_id ~= nil or params.target_id ~= nil then
-    local s_err, t_err
-    src_sprite, s_err = base.resolve_sprite({ id = params.source_id, filename = params.source_filename })
-    if s_err then return s_err end
-    tgt_sprite, t_err = base.resolve_sprite({ id = params.target_id, filename = params.target_filename })
-    if t_err then return t_err end
-  else
-    local src_filename, e1 = base.require_string(params, "source_filename")
-    if e1 then return e1 end
-    local tgt_filename, e2 = base.require_string(params, "target_filename")
-    if e2 then return e2 end
-    for i = 1, #app.sprites do
-      local s = app.sprites[i]
-      local fn = app.fs.fileTitle(s.filename) .. "." .. app.fs.fileExtension(s.filename)
-      if s.filename == src_filename or fn == src_filename or app.fs.fileTitle(s.filename) == src_filename then
-        src_sprite = s
-      end
-      if s.filename == tgt_filename or fn == tgt_filename or app.fs.fileTitle(s.filename) == tgt_filename then
-        tgt_sprite = s
-      end
-    end
-    if not src_sprite then
-      return base.error(-32000, "Source sprite not found: " .. src_filename)
-    end
-    if not tgt_sprite then
-      return base.error(-32000, "Target sprite not found: " .. tgt_filename)
-    end
-  end
+  local src_sprite, s_err = base.resolve_sprite({ id = params.source_id, filename = params.source_filename })
+  if s_err then s_err.error.message = "source: " .. s_err.error.message return s_err end
+  local tgt_sprite, t_err = base.resolve_sprite({ id = params.target_id, filename = params.target_filename })
+  if t_err then t_err.error.message = "target: " .. t_err.error.message return t_err end
 
   -- Find source layer
   local src_layer = base.find_layer(src_sprite, src_layer_name)
   if not src_layer then
     return base.error_layer_not_found(src_layer_name)
   end
-
-  if frame_num < 1 or frame_num > #src_sprite.frames then
-    return base.error_invalid_params("Frame out of range in source sprite")
-  end
+  if src_layer.isGroup then return base.check_pixel_layer(src_layer) end
+  local frame_num, e4 = base.int(params, "frame", { min = 1, max = #src_sprite.frames, default = 1 })
+  if e4 then return e4 end
 
   local src_cel = src_layer:cel(frame_num)
   if not src_cel then
     return base.error(-32000, "No cel at source layer/frame")
   end
-
-  -- Ensure target has enough frames
-  while #tgt_sprite.frames < frame_num do
-    tgt_sprite:newEmptyFrame()
+  local tgt_layer = base.find_layer(tgt_sprite, tgt_layer_name)
+  if tgt_layer then
+    local e5 = base.check_pixel_layer(tgt_layer)
+    if e5 then return e5 end
   end
 
-  local actual_tgt_layer_name = tgt_layer_name or src_layer_name
-
-  app.transaction("Copy Between Sprites", function()
-    -- Find or create target layer
-    local tgt_layer = base.find_layer(tgt_sprite, actual_tgt_layer_name)
-    if not tgt_layer then
-      app.sprite = tgt_sprite
-      tgt_layer = tgt_sprite:newLayer()
-      tgt_layer.name = actual_tgt_layer_name
+  -- The picture in the target's own colours: the same index or pixel value
+  -- means something else in another colour mode or with another palette.
+  local img, pos = base.cel_pixels(src_sprite, src_layer, src_cel)
+  if img.width > 65535 or img.height > 65535 then
+    return base.error_invalid_params(string.format("Nothing was copied: the tilemap makes a picture of %dx%d pixels, and 65535 is the most a cel can have", img.width, img.height))
+  end
+  local alike = src_sprite.colorMode == tgt_sprite.colorMode
+  if alike and src_sprite.colorMode == ColorMode.INDEXED then
+    local a, b = color_util.palette(src_sprite, frame_num), color_util.palette(tgt_sprite, frame_num)
+    alike = #a == #b and color_util.clear_index(src_sprite, src_layer) == color_util.clear_index(tgt_sprite, tgt_layer)
+    for i = 0, #a - 1 do
+      if not alike then break end
+      alike = a:getColor(i).rgbaPixel == b:getColor(i).rgbaPixel
     end
+  end
+  if alike then img = img:clone()
+  else img = base.from_rgb(tgt_sprite, base.to_rgb(src_sprite, img, src_layer, frame_num), tgt_layer, frame_num) end
 
-    -- Clone the image and place it
-    local img_clone = src_cel.image:clone()
-    tgt_sprite:newCel(tgt_layer, frame_num, img_clone, Point(src_cel.position.x, src_cel.position.y))
+  local active = app.sprite
+  local frames_added, replaced = 0, false
+  app.sprite = tgt_sprite
+  local ok, msg = pcall(app.transaction, "Copy Between Sprites", function()
+    while #tgt_sprite.frames < frame_num do
+      tgt_sprite:newEmptyFrame()
+      frames_added = frames_added + 1
+    end
+    if not tgt_layer then
+      tgt_layer = tgt_sprite:newLayer()
+      tgt_layer.name = tgt_layer_name
+    end
+    replaced = tgt_layer:cel(frame_num) ~= nil
+    local cel = tgt_sprite:newCel(tgt_layer, frame_num, img, Point(pos.x, pos.y))
+    if not tgt_layer.isBackground then cel.opacity = src_cel.opacity end
+    cel.data = src_cel.data
   end)
+  if active then app.sprite = active end
+  if not ok then return base.error(-32603, "Nothing was copied: " .. tostring(msg)) end
 
   return base.success({
-    source = src_filename,
-    target = tgt_filename,
-    layer = actual_tgt_layer_name,
+    source = src_sprite.filename,
+    target = tgt_sprite.filename,
+    source_id = src_sprite.id,
+    target_id = tgt_sprite.id,
+    layer = tgt_layer_name,
     frame = frame_num,
+    replaced = replaced or nil,
+    frames_added = frames_added > 0 and frames_added or nil,
   })
 end
 
@@ -6318,9 +7553,11 @@ end
 function autosync.key(path)
   if not path or path == "" then return nil end
   local p = app.fs.normalizePath(path)
-  if app.fs.pathSeparator == "\\" then p = p:lower() end
+  if app.fs.pathSeparator == "\\" then p = base.fold(p) end
   return p
 end
+
+function base.same_path(a, b) return autosync.same_path(a, b) end
 
 function autosync.same_path(a, b)
   local ka, kb = autosync.key(a), autosync.key(b)
@@ -6366,7 +7603,10 @@ function autosync.run(sprite, entry, reason)
     local target = entry.target_dir or "assets/sprites"
     target = target:gsub("\\", "/"):gsub("^/+", ""):gsub("/+$", "")
     local name = entry.name
-    if not name or name == "" then name = godot_export.default_name(sprite) end
+    if not name or name == "" then
+      name = godot_export.default_name(sprite)
+      opts.own_name = true
+    end
     opts.output_dir = app.fs.normalizePath(app.fs.joinPath(entry.godot_project_path, target))
     opts.name = name
     opts.texture_path = entry.texture_path
@@ -6379,7 +7619,7 @@ function autosync.run(sprite, entry, reason)
       status = { ok = false, error = werr.error and werr.error.message or "export failed" }
     else
       status = { ok = true, tres_path = result.tres_path, png_path = result.png_path,
-                 texture_res_path = result.texture_res_path, animations = result.animations }
+                 texture_res_path = result.texture_res_path, animations = result.animations, warnings = result.warnings }
     end
   end)
   autosync.running = false
@@ -6497,11 +7737,13 @@ function godot_cmds.enable_godot_autosync(params)
   end
   local godot_path, e1 = base.require_string(params, "godot_project_path")
   if e1 then return e1 end
-  if not app.fs.isDirectory(godot_path) then
-    return base.error(-32001, "godot_project_path is not a directory: " .. godot_path)
-  end
+  local warning, e2 = godot_export.check_project(godot_path)
+  if e2 then return e2 end
   local opts, oerr = godot_export.parse_options(params)
   if oerr then return oerr end
+  local e3 = godot_export.check_inside("target_dir", base.optional_string(params, "target_dir", nil))
+    or godot_export.check_inside("name", base.optional_string(params, "name", nil))
+  if e3 then return e3 end
 
   local path = app.fs.normalizePath(sprite.filename)
   local entry = {
@@ -6536,6 +7778,7 @@ function godot_cmds.enable_godot_autosync(params)
     config = entry,
     attached = autosync.attached[sprite.id] ~= nil,
     initial_export = run,
+    warnings = warning and { warning } or nil,
   })
 end
 
@@ -6712,6 +7955,8 @@ function file_format.register(plugin)
     return false
   end
   file_format.registered = true
+  base.SAVE_TYPES[file_format.extension] = "animation"
+  base.SAVES_ALL[file_format.extension] = true
   return true
 end
 
@@ -6905,12 +8150,13 @@ local function dispatch(method, params)
     return { result = {
       extension_version = VERSION,
       version = VERSION,
-      tool_count = count_keys(handlers),
+      tool_count = count_keys(handlers) + 1, -- get_server_info itself is answered here
       aseprite_version = tostring(app.version),
       api_version = app.apiVersion,
       ui_available = app.isUIAvailable,
       port = port,
       connected = connected,
+      connection = connection_info and connection_info() or nil,
       verbose_logging = verbose_logging,
       recent_log = recent_log(),
       features = {
@@ -6934,8 +8180,10 @@ local function dispatch(method, params)
     }
   end
 
+  color_util.frame = app.frame and app.frame.frameNumber or nil
   local ok, result = pcall(handler, params or {})
   if not ok then
+    if type(result) == "table" and result.answer then return result.answer end
     return {
       error = {
         code = -32603,
@@ -6950,6 +8198,8 @@ end
 ----------------------------------------------------------------------
 -- WebSocket message handler
 ----------------------------------------------------------------------
+local on_server_control -- defined with the connection code below
+
 local function on_message(msg_data)
   local ok, request = pcall(json.decode, msg_data)
   if not ok or not request then
@@ -6958,25 +8208,57 @@ local function on_message(msg_data)
   end
 
   local method = request.method
+  -- "1.3.3:close_sprite": the server needs at least this version, because older
+  -- ones would ignore a parameter and do something else. They do not know the
+  -- name and refuse.
+  local need, plain = tostring(method):match("^(%d+%.%d+%.%d+):(.+)$")
+  if need then
+    local function number(v)
+      local a, b, c = v:match("(%d+)%.(%d+)%.(%d+)")
+      return a * 1000000 + b * 1000 + c
+    end
+    if number(need) <= number(VERSION) then method = plain end
+  end
   local params = request.params or {}
   local id = request.id
 
+  -- Server control messages (v1.3.1+ servers): never dispatched as commands.
+  if method == "welcome" or method == "rejected" then
+    if on_server_control then on_server_control(method, params) end
+    return
+  end
+
   local response = dispatch(method, params)
+
+  -- The connection can end while a command runs. An error here would open
+  -- Aseprite's Console in front of the user.
+  local function send(text)
+    local sent, why = pcall(function() ws:sendText(text) end)
+    if not sent then log("The answer was not sent: " .. tostring(why)) end
+  end
 
   if id then
     response.jsonrpc = "2.0"
     response.id = id
 
     local ok2, encoded = pcall(json.encode, response)
-    if ok2 and ws then
-      ws:sendText(encoded)
-    else
+    if not ok2 then
+      -- Without an answer the caller would wait until it gives up.
       log("Failed to encode response: " .. tostring(encoded))
+      ok2, encoded = pcall(json.encode, { jsonrpc = "2.0", id = id,
+        error = { code = -32603, message = "The command ran, but its answer cannot be sent: " .. base.for_json(tostring(encoded)) } })
+    elseif #encoded > base.MAX_MESSAGE then
+      -- The server would drop the connection, and with it all waiting calls.
+      ok2, encoded = pcall(json.encode, { jsonrpc = "2.0", id = id,
+        error = { code = -32603, message = string.format("The command ran, but its answer is too large to send (%.0f MB, the most is %.0f MB)", #encoded / 1e6, base.MAX_MESSAGE / 1e6) } })
     end
+    if ok2 and ws then send(encoded) end
+    -- Changes made by a script do not show in the window by themselves.
+    if app.isUIAvailable then pcall(function() app.refresh() end) end
   elseif response and response.method == "pong" then
     local ok2, encoded = pcall(json.encode, { jsonrpc = "2.0", method = "pong" })
     if ok2 and ws then
-      ws:sendText(encoded)
+      send(encoded)
     end
   end
 end
@@ -7019,8 +8301,58 @@ local connect_failed = false
 local connecting = false
 local network_denied = false
 
+-- Duplicate-connection / flap protection (v1.3.1).
+-- * instance_id identifies this Aseprite process; together with `generation`
+--   it is sent in a `hello` right after OPEN, so a v1.3.1+ server can tell a
+--   legitimate reconnect (higher generation) from a leftover socket (same or
+--   lower generation) and from another Aseprite window, and reject the
+--   duplicate instead of kicking the live connection off.
+-- * Aseprite's WebSocket (IXWebSocket) reconnects on its own by default. That
+--   built-in reconnect raced the plugin's own reconnect: a superseded socket
+--   came back as a second connection, the server replaced the live one with
+--   it, and the two kept knocking each other off (the reported
+--   connect/disconnect loop). The plugin is the only reconnect authority now;
+--   the built-in one is pushed far out (see WS_AUTO_RECONNECT_WAIT_S).
+-- * Sessions that die young count as flaps and back off exponentially
+--   (3 s .. 60 s); a rejection from the server backs off too.
+local WS_AUTO_RECONNECT_WAIT_S = 3600
+local FLAP_SESSION_SECONDS = 10
+local BACKOFF_MAX_SECONDS = 60
+local instance_id = string.format("%x-%x-%x", os.time(), math.random(0, 0x7fffffff),
+  math.floor((os.clock() * 1000000) % 0x7fffffff))
+local opened_at = nil
+local flap_count = 0
+local next_connect_at = 0
+local server_id = nil
+local last_reject = nil
+
+local function backoff_seconds(n)
+  local s = 3 * (2 ^ math.max(0, n - 1))
+  if s > BACKOFF_MAX_SECONDS then s = BACKOFF_MAX_SECONDS end
+  return math.floor(s)
+end
+
+-- Called when the current session ends (CLOSE/ERROR after OPEN).
+local function note_session_end()
+  if opened_at then
+    if os.time() - opened_at < FLAP_SESSION_SECONDS then
+      flap_count = flap_count + 1
+      next_connect_at = os.time() + backoff_seconds(flap_count)
+      log("Short-lived connection (" .. flap_count .. " in a row); next attempt in " ..
+        backoff_seconds(flap_count) .. " s")
+    else
+      flap_count = 0
+    end
+    opened_at = nil
+  end
+end
+
 local function connect()
   if connecting then return end
+  if connected and ws then
+    -- Never keep two sockets: an explicit reconnect replaces the current one.
+    log("Replacing the current connection")
+  end
   -- Destroy old connection completely
   if ws then
     pcall(function() ws:close() end)
@@ -7041,6 +8373,9 @@ local function connect()
     sock = WebSocket {
       url = url,
       deflate = false,
+      -- Keep IXWebSocket's own auto-reconnect out of the way (see above).
+      minreconnectwait = WS_AUTO_RECONNECT_WAIT_S,
+      maxreconnectwait = WS_AUTO_RECONNECT_WAIT_S,
       onreceive = function(mt, data, err)
         if my_gen ~= generation then
           -- Event from a socket that has already been superseded; ignore it and
@@ -7050,21 +8385,40 @@ local function connect()
         end
         last_activity = os.time()
         if mt == WebSocketMessageType.OPEN then
+          if opened or ws ~= sock then
+            -- A second OPEN on the same object (or an OPEN for a socket the
+            -- plugin already dropped) is the library's own auto-reconnect;
+            -- only the plugin decides about reconnects.
+            log("Ignoring library auto-reconnect")
+            pcall(function() sock:close() end)
+            if ws == sock then ws = nil end
+            connected = false
+            return
+          end
           connected = true
           opened = true
+          opened_at = os.time()
           stale_retries = 0
           sticky_port = port
           sticky_fails = 0
-          log("Connected to MCP server")
+          log("Connected to MCP server (generation " .. my_gen .. ")")
+          -- Identify this socket so the server can de-duplicate. Older
+          -- servers ignore the notification (no id, no reply).
+          pcall(function()
+            sock:sendText(json.encode({ jsonrpc = "2.0", method = "hello", params = {
+              instance = instance_id, generation = my_gen, version = VERSION } }))
+          end)
         elseif mt == WebSocketMessageType.TEXT then
           on_message(data)
         elseif mt == WebSocketMessageType.CLOSE then
           connected = false
           log("Disconnected from MCP server")
+          note_session_end()
           pcall(function() sock:close() end)
           if ws == sock then ws = nil end
         elseif mt == WebSocketMessageType.ERROR then
           connected = false
+          note_session_end()
           if not opened then
             -- Connect attempt failed (e.g. ECONNREFUSED): let the health check
             -- decide whether to rotate to the next port.
@@ -7101,6 +8455,44 @@ local function connect()
   end
 end
 
+connection_info = function()
+  return {
+    instance_id = instance_id,
+    generation = generation,
+    flap_count = flap_count,
+    retry_in_seconds = math.max(0, next_connect_at - os.time()),
+    last_reject = last_reject,
+    server_id = server_id,
+  }
+end
+
+on_server_control = function(method, params)
+  if method == "welcome" then
+    server_id = params and params.server or nil
+    last_reject = nil
+    log("Server accepted this connection (server " .. tostring(server_id) .. ")")
+  elseif method == "rejected" then
+    -- The server keeps another, live connection (ours from an older
+    -- generation, or another Aseprite window). Drop this one and back off;
+    -- if another Aseprite owns this server, look at the next port.
+    local reason = params and params.reason or "unknown"
+    last_reject = reason
+    connected = false
+    opened_at = nil
+    flap_count = flap_count + 1
+    next_connect_at = os.time() + backoff_seconds(flap_count)
+    log("Server rejected this connection (" .. tostring(reason) .. "); retrying in " ..
+      backoff_seconds(flap_count) .. " s")
+    if reason == "busy" then
+      sticky_port = nil
+      advance_port()
+    end
+    generation = generation + 1 -- ignore the rest of this socket's events
+    if ws then pcall(function() ws:close() end) end
+    ws = nil
+  end
+end
+
 ----------------------------------------------------------------------
 -- Persistent health check timer (always running)
 -- Checks every 3 seconds; if disconnected, attempts reconnect.
@@ -7115,6 +8507,9 @@ local function start_health_check()
     ontick = function()
       if network_denied or connecting then return end
       local now = os.time()
+      if not connected and not ws and now < next_connect_at then
+        return -- backing off after flapping or a rejection
+      end
       local stale = (now - last_activity) > STALE_SECONDS
       if connected then
         -- Server pings keep last_activity fresh; if it goes stale the peer
@@ -7209,6 +8604,8 @@ function init(plugin)
     onclick = function()
       log("Manual reconnect requested")
       network_denied = false
+      flap_count = 0
+      next_connect_at = 0
       connect()
     end,
   }
@@ -7219,6 +8616,10 @@ function init(plugin)
     group = "help_about",
     onclick = function()
       local status = connected and "Connected" or "Disconnected"
+      if not connected and next_connect_at > os.time() then
+        status = status .. " (retrying in " .. (next_connect_at - os.time()) .. " s" ..
+          (last_reject and (", last rejected: " .. last_reject) or "") .. ")"
+      end
       local dlg = Dialog("Aseprite MCP Pro")
       dlg:label { label = "Version:", text = VERSION }
       dlg:newrow()
@@ -7262,7 +8663,9 @@ function init(plugin)
         verbose_logging = dlg.data.verbose and true or false
         plugin.preferences.verbose_logging = verbose_logging
         local new_port = math.floor(dlg.data.port)
-        if new_port ~= port then
+        if new_port < PORT_MIN or new_port > PORT_MAX then
+          app.alert("The server uses a port from " .. PORT_MIN .. " to " .. PORT_MAX .. ". It is still " .. port .. ".")
+        elseif new_port ~= port then
           port = new_port
           plugin.preferences.port = port
           log("Port changed to " .. port .. ". Reconnecting...")

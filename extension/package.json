@@ -2,7 +2,7 @@
   "name": "aseprite-mcp-pro",
   "displayName": "Aseprite MCP Pro",
   "description": "MCP bridge for AI-powered pixel art editing in Aseprite (129 MCP tools, Godot export / auto-sync)",
-  "version": "1.3.0",
+  "version": "1.3.3",
   "author": "aseprite-mcp-pro",
   "publisher": "aseprite-mcp-pro",
   "license": "MIT",
