@@ -53,7 +53,7 @@ local RECONNECT_INTERVAL_MS = 3000
 -- If no message (incl. server pings) arrives within this window, treat the
 -- connection as dead and force a reconnect even if no CLOSE/ERROR event fired.
 local STALE_SECONDS = 20
-local VERSION = "1.3.3"
+local VERSION = "1.3.4"
 
 -- State
 local ws = nil
@@ -796,6 +796,8 @@ function base.edit_cel(sprite, layer, frame_number, area, label, fn)
       if cel.position.x ~= r.x or cel.position.y ~= r.y then cel.position = Point(r.x, r.y) end
     end
   end)
+  base.touch(cel)
+  base.look(sprite, layer)
   return cel
 end
 
@@ -807,6 +809,28 @@ function base.linked_cels(cel)
     if c.image.id == id then out[#out + 1] = c end
   end
   return out
+end
+
+-- Tools that change one cel call this: linked cels change with it, and
+-- dispatch() names their frames in the answer.
+function base.touch(cel)
+  if not cel then return end
+  local cels = base.linked_cels(cel)
+  if #cels < 2 then return end
+  base.touched = base.touched or {}
+  for _, c in ipairs(cels) do base.touched[c.frameNumber] = true end
+end
+
+-- For tools that also draw on hidden and locked layers.
+function base.look(sprite, layer)
+  local l = layer
+  while l ~= sprite and l.isVisible do l = l.parent end
+  if l ~= sprite then base.unseen = "'" .. l.name .. "' is hidden, so the change does not show"
+  elseif not layer.isEditable then base.unseen = "'" .. layer.name .. "' is locked in Aseprite, and was changed anyway. Undo if it should stay as it was" end
+end
+
+function base.add_note(answer, text)
+  answer.note = answer.note and answer.note .. ". " .. text or text
 end
 
 function base.unique_cels(layer)
@@ -828,6 +852,7 @@ function base.use_tool(sprite, layer, frame, label, area, color, opts)
   if layer.isGroup then return nil, base.check_pixel_layer(layer) end
   local n = frame.frameNumber
   local before = layer:cel(n)
+  base.touch(before) -- now: a cel that is erased is gone afterwards, in every linked frame
   local canvas = Rectangle(0, 0, sprite.width, sprite.height)
   local old, old_pos = base.cel_pixels(sprite, layer, before, canvas)
   if old then old = old:clone() end
@@ -836,7 +861,19 @@ function base.use_tool(sprite, layer, frame, label, area, color, opts)
   -- The ink the user last chose (lock alpha, shading, ...) must not decide
   -- here. A transparent colour erases.
   opts.ink = color.alpha == 0 and Ink.COPY_COLOR or Ink.SIMPLE
-  local ok, msg = pcall(app.transaction, label, function() app.useTool(opts) end)
+  -- In "tiles" mode the color would be taken for a tile number.
+  if TilemapMode then opts.tilemapMode = TilemapMode.PIXELS end
+  local shared = layer.isTilemap and base.tiles_used_twice(sprite, layer, before)
+  -- What the user has switched on for drawing by hand (mirror drawing, snap to
+  -- grid, tiled mode, bucket settings) must not move or add pixels here.
+  local prefs = app.preferences
+  local function bucket() return prefs.tool("paint_bucket").floodfill end
+  local ok, msg = pcall(base.with_settings, {
+    { function() return prefs.symmetry_mode end, "enabled", false },
+    { function() return prefs.document(sprite).grid end, "snap", false },
+    { function() return prefs.document(sprite).tiled end, "mode", 0 },
+    { bucket, "refer_to", 0 }, { bucket, "stop_at_grid", 0 }, { bucket, "pixel_connectivity", 0 },
+  }, function() app.transaction(label, function() app.useTool(opts) end) end)
   if not ok then
     local why = ""
     if not layer.isEditable then why = " (the layer is locked)" elseif not layer.isVisible then why = " (the layer is hidden)" end
@@ -850,6 +887,7 @@ function base.use_tool(sprite, layer, frame, label, area, color, opts)
   local extra = { drawn_color = color_util.drawn_as(sprite, color, layer) }
   if not changed then
     extra.changed = false
+    base.touched = nil
     if not layer.isEditable then
       return nil, base.error_invalid_params("Nothing was drawn: the layer '" .. layer.name .. "' is locked")
     elseif not layer.isVisible then
@@ -859,8 +897,130 @@ function base.use_tool(sprite, layer, frame, label, area, color, opts)
     else
       extra.note = "No pixel changed: they already had this color, or the drawing does not reach the canvas"
     end
+  else
+    if not sprite.selection.isEmpty then
+      local cut
+      if opts.tool == "paint_bucket" then
+        cut = base.fill_was_cut(sprite, old, old_pos, opts)
+      else
+        local outside = Selection(geometry.clamp_rect(area, sprite))
+        outside:subtract(sprite.selection)
+        cut = not outside.isEmpty
+      end
+      if cut then
+        extra.only_selection = true
+        extra.note = "A selection is active, so only the part inside it was drawn. Use deselect to draw everywhere"
+      elseif cut == nil then
+        extra.note = "A selection is active, and nothing is drawn outside of it. Use deselect to draw everywhere"
+      end
+    end
+    local cells = 0
+    for _, t in ipairs(shared or {}) do
+      local now = layer.tileset:getTile(t.index)
+      if now and not now:isEqual(t.image) then cells = cells + t.cells end
+    end
+    if cells > 0 then
+      extra.shared_tile_cells = cells
+      base.add_note(extra, string.format("The tiles drawn on are used in %d cells, and the drawing now shows in all of them. To change one cell only, undo and give it a tile of its own first with set_tile", cells))
+    end
   end
   return extra, nil
+end
+
+-- Whether a fill would have gone on outside the selection: a pixel there has
+-- the color that was filled, and touches a filled one (or need not touch it).
+-- nil when the area is too large to tell.
+function base.fill_was_cut(sprite, old, old_pos, opts)
+  local clear = sprite.colorMode == ColorMode.INDEXED and sprite.transparentColor or 0
+  local function at(img, pos, x, y)
+    if not img then return clear end
+    x, y = x - pos.x, y - pos.y
+    if x < 0 or y < 0 or x >= img.width or y >= img.height then return clear end
+    return img:getPixel(x, y)
+  end
+  local rest = Selection(Rectangle(0, 0, sprite.width, sprite.height))
+  rest:subtract(sprite.selection)
+  if rest.isEmpty then return false end
+  local pc, seed = app.pixelColor, at(old, old_pos, opts.points[1].x, opts.points[1].y)
+  local tolerance = opts.tolerance or 0
+  local function same(v)
+    if v == seed then return true end
+    if tolerance == 0 then return false end
+    if sprite.colorMode == ColorMode.RGB then
+      if pc.rgbaA(v) == 0 and pc.rgbaA(seed) == 0 then return true end
+      return math.abs(pc.rgbaR(v) - pc.rgbaR(seed)) <= tolerance and math.abs(pc.rgbaG(v) - pc.rgbaG(seed)) <= tolerance
+        and math.abs(pc.rgbaB(v) - pc.rgbaB(seed)) <= tolerance and math.abs(pc.rgbaA(v) - pc.rgbaA(seed)) <= tolerance
+    elseif sprite.colorMode == ColorMode.GRAY then
+      return math.abs(pc.grayaV(v) - pc.grayaV(seed)) <= tolerance and math.abs(pc.grayaA(v) - pc.grayaA(seed)) <= tolerance
+    end
+    return math.abs(v - seed) <= tolerance
+  end
+  local sel = sprite.selection
+  local function left_out(x, y)
+    return x >= 0 and y >= 0 and x < sprite.width and y < sprite.height and not sel:contains(x, y) and same(at(old, old_pos, x, y))
+  end
+  if not opts.contiguous then
+    for y = 0, sprite.height - 1 do
+      for x = 0, sprite.width - 1 do if left_out(x, y) then return true end end
+    end
+    return false
+  end
+  -- The filled area again, row by row from the start; also over pixels that
+  -- had the new color before. known: 1 filled, 2 not.
+  local w, h, stop = sprite.width, sprite.height, os.clock() + 3
+  local known, todo, cut = {}, { opts.points[1].y * w + opts.points[1].x }, false
+  local function filled(x, y)
+    if x < 0 or y < 0 or x >= w or y >= h then return false end
+    local i = y * w + x
+    local k = known[i]
+    if not k then
+      k = 2
+      if same(at(old, old_pos, x, y)) then
+        if sel:contains(x, y) then k = 1 else cut = true end
+      end
+      known[i] = k
+    end
+    return k == 1
+  end
+  while #todo > 0 and not cut do
+    local i = table.remove(todo)
+    local x, y = i % w, i // w
+    if known[i] ~= 3 then
+      while filled(x - 1, y) do x = x - 1 end
+      local up, down = false, false
+      while filled(x, y) do
+        known[y * w + x] = 3
+        local u, d = filled(x, y - 1), filled(x, y + 1)
+        if u and not up then todo[#todo + 1] = (y - 1) * w + x end
+        if d and not down then todo[#todo + 1] = (y + 1) * w + x end
+        up, down, x = u, d, x + 1
+      end
+      if os.clock() > stop then return nil end
+    end
+  end
+  return cut
+end
+
+-- The tiles of this cel that are used in more than one cell, also of other
+-- layers with the same tileset, with a copy of their picture.
+function base.tiles_used_twice(sprite, layer, cel)
+  local out, count, here = {}, {}, {}
+  if not cel then return out end
+  local pc = app.pixelColor
+  for _, l in ipairs(base.all_layers(sprite)) do
+    for _, c in ipairs(l.isTilemap and l.tileset == layer.tileset and base.unique_cels(l) or {}) do
+      for it in c.image:pixels() do
+        local i = pc.tileI(it())
+        count[i] = (count[i] or 0) + 1
+        if c.image.id == cel.image.id then here[i] = true end
+      end
+    end
+  end
+  for i in pairs(here) do
+    local tile = i > 0 and count[i] > 1 and layer.tileset:getTile(i)
+    if tile then out[#out + 1] = { index = i, cells = count[i], image = tile:clone() } end
+  end
+  return out
 end
 
 function base.tool_color(sprite, color, layer)
@@ -945,6 +1105,7 @@ function base.load_rgb(path)
     ok = pcall(function()
       local s = Sprite { fromFile = path, oneFrame = true }
       img = base.render(s, 1)
+      base.shown[s.id] = nil
       s:close()
     end)
     if active then app.sprite = active end
@@ -993,7 +1154,10 @@ function base.set_tag_frames(sprite, tag, from, to)
 end
 
 -- The flattened frame as an RGB image, whatever the sprite's colour mode is.
+base.shown = {}
+
 function base.render(sprite, frame_number)
+  base.mark_shown(sprite, frame_number)
   local img = Image(ImageSpec { width = sprite.width, height = sprite.height, colorMode = ColorMode.RGB, transparentColor = 0 })
   img:clear()
   img:drawSprite(sprite, frame_number)
@@ -1130,6 +1294,38 @@ base.SAVE_TYPES = {
 
 base.SAVES_ALL = { ase = true, aseprite = true, png = true, gif = true } -- every sprite can be saved as these
 
+-- Layers that only help while drawing (a reference picture, guide lines) are
+-- marked, so that exports can say when they are in the picture.
+function base.mark_helper(layer)
+  pcall(function() layer.properties("aseprite-mcp-pro").helper = true end) -- older versions have none
+end
+
+-- The frames a command has rendered, for each sprite.
+function base.mark_shown(sprite, frame_number)
+  local s = base.shown[sprite.id] or { sprite = sprite, frames = {} }
+  base.shown[sprite.id] = s
+  s.frames[frame_number] = true
+end
+
+-- Those that are in a frame that was rendered.
+function base.visible_helpers()
+  local names = {}
+  for _, s in pairs(base.shown) do
+    local sprite = s.sprite
+    for _, layer in ipairs(base.all_layers(sprite)) do
+      local ok, helper = pcall(function() return layer.properties("aseprite-mcp-pro").helper end)
+      local shown, l = ok and helper == true and layer.opacity > 0, layer
+      while shown and l ~= sprite do shown, l = l.isVisible and (l.opacity or 255) > 0, l.parent end
+      if shown then
+        shown = false
+        for _, cel in ipairs(layer.cels) do shown = shown or (s.frames[cel.frameNumber] and cel.opacity > 0) end
+      end
+      if shown then names[#names + 1] = "'" .. layer.name .. "'" end
+    end
+  end
+  return names
+end
+
 -- Aseprite asks the user for access to files, and takes the function that calls
 -- io.open, app.open ... for the script that wants it. So they must never be
 -- handed to pcall themselves (pcall(io.open, path)), only inside a function.
@@ -1240,6 +1436,149 @@ function base.files_of_save(sprite, path)
     files[#files + 1] = head .. string.format("%0" .. width .. "d", first + i) .. tail
   end
   return files
+end
+
+-- What a GIF changes: whether the sprite has half-transparent pixels, and
+-- whether colors change (more than 256 in a frame, or some that differ by one
+-- step only, which Aseprite merges). nil when there are too many pixels to look
+-- at them all.
+function base.gif_loss(sprite)
+  local indexed = sprite.colorMode == ColorMode.INDEXED
+  if indexed then
+    -- Most opened GIFs: nothing in them can be half-transparent.
+    local solid = true
+    for i = 1, #sprite.palettes do -- (ipairs runs past the end here)
+      local pal = sprite.palettes[i]
+      for k = 0, #pal - 1 do local a = pal:getColor(k).alpha; solid = solid and (a == 0 or a == 255) end
+    end
+    for _, l in ipairs(base.all_layers(sprite)) do
+      solid = solid and (l.opacity or 255) == 255
+      for _, cel in ipairs(l.cels or {}) do solid = solid and cel.opacity == 255 end
+    end
+    if solid then return false, false end
+  end
+  local pc, stop, n, half, merged = app.pixelColor, os.clock() + 4, 0, false, false
+  for i = 1, #sprite.frames do
+    local seen, near, count = {}, {}, 0
+    for it in base.render(sprite, i):pixels() do
+      local v = it()
+      if not seen[v] then
+        seen[v] = true
+        local a = pc.rgbaA(v)
+        half = half or (a > 0 and a < 255)
+        if a > 0 and not indexed then
+          local key = v & 0x00fefefe
+          count = count + 1
+          merged = merged or near[key] or count > 255
+          near[key] = true
+        end
+        if half and (merged or indexed) then return half, merged end
+      end
+      n = n + 1
+      if n % 65536 == 0 and os.clock() > stop then return half or nil, merged or nil end
+    end
+  end
+  return half, merged
+end
+
+-- The colors that are other ones in the file just written; nil when they are
+-- the same (or the type cannot be read here).
+function base.inexact_colors(sprite, path)
+  local ext = (app.fs.fileExtension(path) or ""):lower()
+  if ext == "gif" then
+    local _, merged = base.gif_loss(sprite)
+    if merged == false then return nil end
+    return merged and "some exact colors" or "some exact colors, if there are too many"
+  end
+  if not base.SAVE_TYPES[ext] or ext == "png" or ext == "ase" or ext == "aseprite" then return nil end
+  local files, stop = base.files_of_save(sprite, path), os.clock() + 4
+  for i, file in ipairs(files) do
+    local there = base.load_rgb(file)
+    if not there then return "maybe the exact colors or the transparency (the file could not be read again to compare)" end
+    if not there:isEqual(base.render(sprite, i)) then return "the exact colors or the transparency" end
+    if i < #files and os.clock() > stop then return "maybe the exact colors or the transparency (too many frames to compare them all)" end
+  end
+  if #files > 1 or #sprite.frames == 1 or ext == "ico" then return nil end
+  -- All frames are in the one file. Aseprite can write fewer of them, when some
+  -- are the same, so each has to be found in its order.
+  local active, same, whole = app.sprite, true, false
+  pcall(function()
+    local s = Sprite { fromFile = files[1] }
+    local ok = pcall(function()
+      local k = 1
+      for i = 1, #sprite.frames do
+        local want = base.render(sprite, i)
+        while k <= #s.frames and not base.render(s, k):isEqual(want) do k = k + 1 end
+        same = k <= #s.frames
+        whole = same and i == #sprite.frames
+        if not same or os.clock() > stop then break end
+      end
+    end)
+    whole = whole and ok
+    base.shown[s.id] = nil
+    s:close()
+  end)
+  if active then app.sprite = active end
+  if not same then return "the exact colors or the transparency" end
+  return not whole and "maybe the exact colors or the transparency (not all frames could be compared)" or nil
+end
+
+base.inexact = {} -- id of a sprite -> the file it was saved as, and what that changed
+
+-- What a file of this type cannot keep of the sprite; nil when it keeps all.
+function base.not_in_file(sprite, path)
+  local ext = (app.fs.fileExtension(path) or ""):lower()
+  local kind = base.SAVE_TYPES[ext]
+  if not kind or ext == "ase" or ext == "aseprite" then return nil end
+  local lost, layers, tilemaps, hidden = {}, 0, 0, {}
+  for _, layer in ipairs(base.all_layers(sprite)) do
+    if not layer.isGroup then layers = layers + 1 end
+    if layer.isTilemap then tilemaps = tilemaps + 1 end
+    if not layer.isVisible then hidden[#hidden + 1] = "'" .. layer.name .. "'" end
+  end
+  local function add(n, what) if n > 0 then lost[#lost + 1] = string.format("%d %s%s", n, what, n > 1 and "s" or "") end end
+  if layers > 1 then add(layers, "separate layer") end
+  if #hidden > 0 then lost[#lost + 1] = "hidden: " .. table.concat(hidden, ", ") end
+  add(tilemaps, "tilemap")
+  add(#sprite.tags, "tag")
+  add(#sprite.slices, "slice")
+  if ext == "gif" then
+    local half = base.gif_loss(sprite)
+    if half ~= false then lost[#lost + 1] = half and "half-transparent pixels" or "half-transparent pixels, if there are any" end
+    local exact = true
+    for _, frame in ipairs(sprite.frames) do exact = exact and base.ms(frame) % 10 == 0 end
+    if not exact then lost[#lost + 1] = "the exact times of the frames" end
+  elseif ext ~= "webp" and #sprite.frames > 1 then
+    -- Pictures without times are opened with 100 ms; fli and flc hold one time.
+    local own, one = ext ~= "fli" and ext ~= "flc" and 100 or base.ms(sprite.frames[1]), true
+    for _, frame in ipairs(sprite.frames) do one = one and base.ms(frame) == own end
+    if not one then lost[#lost + 1] = "the times of the frames" end
+  end
+  local inexact = base.inexact[sprite.id]
+  if inexact and inexact.file == path then lost[#lost + 1] = inexact.what end
+  return #lost > 0 and lost or nil
+end
+
+-- What a GIF shows differently: times in 1/100 s, pixels only clear or solid.
+function base.gif_note(sprite)
+  local notes, times = {}, {}
+  for i, frame in ipairs(sprite.frames) do
+    local ms = base.ms(frame)
+    if ms % 10 ~= 0 then times[#times + 1] = string.format("frame %d: %d -> %d ms", i, ms, ms // 10 * 10) end
+  end
+  if #times > 0 then
+    local shown = table.concat(times, ", ", 1, math.min(3, #times))
+    notes[1] = "A GIF only holds times in steps of 10 ms (" .. shown .. (#times > 3 and string.format(" and %d more", #times - 3) or "") .. ")"
+  end
+  local half, merged = base.gif_loss(sprite)
+  if merged then notes[#notes + 1] = "A GIF has at most 256 colors in a frame, and Aseprite merges colors that are nearly the same: some are a little different in the file" end
+  if half then notes[#notes + 1] = "A GIF has no half-transparent pixels: they are solid or clear in the file" end
+  if half == nil or merged == nil then
+    notes[#notes + 1] = "This sprite has too many pixels to look at them all"
+    if half == nil then notes[#notes + 1] = "A GIF has no half-transparent ones: if there are any, they are solid or clear in the file" end
+    if merged == nil then notes[#notes + 1] = "A GIF has at most 256 colors in a frame: if there are more, some are a little different in the file" end
+  end
+  return #notes > 0 and table.concat(notes, ". ") or nil
 end
 
 -- Saves a sprite. how: "copy" (keeps the sprite's own name) or "as".
@@ -1561,6 +1900,26 @@ end
 -- The per-format options dialogs ("GIF Options", JPEG quality, ...) behave the
 -- same way. Run fn with all of them off (Aseprite then answers "Yes" / uses
 -- the stored options) and restore the user's settings afterwards.
+-- Runs fn with some of the user's settings changed, and puts them back.
+-- list: { settings section, key, value for this time }
+function base.with_settings(list, fn)
+  local saved = {}
+  for _, a in ipairs(list) do
+    pcall(function()
+      local section = a[1]()
+      local old = section[a[2]]
+      if old ~= nil and old ~= a[3] then
+        section[a[2]] = a[3]
+        saved[#saved + 1] = { section, a[2], old }
+      end
+    end)
+  end
+  local ok, res = pcall(fn)
+  for _, s in ipairs(saved) do pcall(function() s[1][s[2]] = s[3] end) end
+  if not ok then error(res, 0) end
+  return res
+end
+
 local FORMAT_ALERTS = {
   { "save_file", "show_file_format_doesnt_support_alert" },
   { "save_file", "show_export_animation_in_sequence_alert" },
@@ -1639,6 +1998,14 @@ function sprite_cmds.open_sprite(params)
     prefs = app.preferences.open_file
     before = prefs.open_sequence
   end)
+  local open_already, unsaved = {}, false
+  for _, s in ipairs(app.sprites) do
+    if autosync.same_path(s.filename, path) then
+      open_already[#open_already + 1] = s.id
+      local known, modified = pcall(function() return s.isModified end)
+      unsaved = unsaved or (known and modified)
+    end
+  end
   local sequence = params.sequence
   if sequence == nil and before == 0 then sequence = false end -- 0: ask, 1: yes, 2: no
   local ok, sprite = pcall(function()
@@ -1651,6 +2018,7 @@ function sprite_cmds.open_sprite(params)
     return base.error(-32603, "Failed to open file: " .. path)
   end
 
+  local twice = #open_already > 0
   return base.success({
     width = sprite.width,
     height = sprite.height,
@@ -1658,6 +2026,9 @@ function sprite_cmds.open_sprite(params)
     filename = sprite.filename,
     layers = #sprite.layers,
     frames = #sprite.frames,
+    already_open = twice and open_already or nil,
+    note = twice and string.format("This file was open already%s. This is a second sprite read from the file, and saving one overwrites the other. To go on with the first, close this one and use set_active_sprite with id %d",
+      unsaved and ", with unsaved changes that are not in this one" or "", open_already[1]) or nil,
   })
 end
 
@@ -1680,8 +2051,31 @@ function sprite_cmds.save_sprite(params)
     if not ok then return nil, base.error(-32603, "Save failed: " .. tostring(files)) end
     return files, save_err
   end
+  -- own: the file is the sprite's own now, and what is not in it is gone when
+  -- the sprite is closed.
+  local function finish(answer, file, own)
+    if own then
+      local what = base.inexact_colors(sprite, file)
+      base.inexact[sprite.id] = what and { file = sprite.filename, what = what } or nil
+    end
+    if (app.fs.fileExtension(file) or ""):lower() == "gif" then
+      local gif = base.gif_note(sprite)
+      if gif then base.add_note(answer, gif) end
+    elseif not own then
+      local what = base.inexact_colors(sprite, file)
+      if what then base.add_note(answer, "Not the same in the saved file: " .. what) end
+    end
+    local lost = own and base.not_in_file(sprite, sprite.filename)
+    if lost then
+      answer.not_saved = lost
+      base.add_note(answer, string.format("A .%s file only keeps the finished picture. Not in it: %s. Save it as .aseprite too (path, rename: true) before closing it, or they are lost",
+        app.fs.fileExtension(file):lower(), table.concat(lost, "; ")))
+    end
+    return base.success(answer)
+  end
   if path then
     if path == "" then return base.error_invalid_params("path is empty") end
+    local _, synced = autosync.find(sprite.filename)
     local files, save_err = save(path, rename and "as" or "copy")
     if save_err then return save_err end
     local resolved, exists, rewritten = base.resolve_saved_path(path)
@@ -1694,7 +2088,7 @@ function sprite_cmds.save_sprite(params)
     if rename or autosync.same_path(resolved, sprite.filename) then
       sync = autosync.after_save(sprite, "save_sprite")
     end
-    return base.success({
+    local answer = {
       filename = resolved,
       requested_path = path,
       exists = exists,
@@ -1703,13 +2097,17 @@ function sprite_cmds.save_sprite(params)
       files = #files > 1 and files or nil,
       note = #files > 1 and "This file type holds one frame, so every frame was saved to its own file" or nil,
       autosync = sync,
-    })
+    }
+    if rename and synced and synced.enabled ~= false and not autosync.find(sprite.filename) then
+      base.add_note(answer, "The Godot auto-sync stays with " .. synced.path .. " and does not follow this file. Use enable_godot_autosync for the new one")
+    end
+    return finish(answer, path, rename)
   elseif sprite.filename and sprite.filename ~= "" and sprite.filename ~= "Sprite" then
     local files, save_err = save(sprite.filename, "as")
     if save_err then return save_err end
     local resolved, exists = base.resolve_saved_path(files[1])
     local sync = autosync.after_save(sprite, "save_sprite")
-    return base.success({ filename = resolved, exists = exists, files = #files > 1 and files or nil, autosync = sync })
+    return finish({ filename = resolved, exists = exists, files = #files > 1 and files or nil, autosync = sync }, resolved, true)
   else
     return base.error_invalid_params(
       "Sprite has no filename. Please provide a 'path' parameter to save to.")
@@ -1720,8 +2118,32 @@ function sprite_cmds.close_sprite(params)
   local sprite, err = base.sprite_or_active(params, true)
   if err then return err end
 
+  -- close() asks nobody and leaves nothing to reopen, so what is in no file is
+  -- kept in one first.
+  local known, modified = pcall(function() return sprite.isModified end)
+  local kept
+  local changed = known and modified
+  if changed or base.not_in_file(sprite, sprite.filename) then
+    local stem = app.fs.fileTitle(sprite.filename):gsub("[^%w%-_]", "_")
+    for n = 1, 1000 do
+      kept = app.fs.joinPath(app.fs.tempPath, string.format("aseprite_mcp_unsaved_%s_%s_%d.aseprite", stem, os.date("%Y%m%d_%H%M%S"), n))
+      if not app.fs.isFile(kept) then break end
+    end
+    local active = app.sprite
+    app.sprite = sprite
+    local ok = pcall(base.without_format_alert, function() app.command.SaveFileCopyAs { ui = false, filename = kept } end)
+    if active and active ~= sprite then app.sprite = active end
+    if not ok or not app.fs.isFile(kept) then
+      return base.error(-32603, "The sprite was not closed: it has unsaved changes, and they could not be kept in " .. kept .. ". Save it with save_sprite first")
+    end
+  end
+  base.inexact[sprite.id] = nil
   sprite:close()
-  return base.success({ closed = true })
+  return base.success({
+    closed = true,
+    unsaved_copy = kept,
+    note = kept and "The sprite had " .. (changed and "unsaved changes that are" or "more than its file type can hold, such as layers, tags or times, that is") .. " not in its own file. unsaved_copy is a temporary file with everything. To keep it, open it and save it where it belongs" or nil,
+  })
 end
 
 function sprite_cmds.get_sprite_info(params)
@@ -1847,8 +2269,17 @@ function sprite_cmds.resize_sprite(params)
   local scale_content = base.optional_bool(params, "scale_content", true)
   local method = base.optional_string(params, "method", "nearest")
 
+  local note
   if sprite.width ~= n.width or sprite.height ~= n.height then
     if scale_content then
+      for _, layer in ipairs(base.all_layers(sprite)) do
+        if layer.isTilemap and not note then
+          local t = layer.tileset.grid.tileSize
+          if t.width * n.width % sprite.width ~= 0 or t.height * n.height % sprite.height ~= 0 then
+            note = string.format("The %dx%d tiles of '%s' do not scale to whole pixels, so its tiles have another size than the rest of the picture. Use a size where they do, for example twice the old one", t.width, t.height, layer.name)
+          end
+        end
+      end
       app.command.SpriteSize {
         ui = false,
         width = n.width,
@@ -1867,6 +2298,7 @@ function sprite_cmds.resize_sprite(params)
   return base.success({
     width = sprite.width,
     height = sprite.height,
+    note = note,
   })
 end
 
@@ -1897,6 +2329,12 @@ function sprite_cmds.crop_sprite(params)
   })
 end
 
+function base.top_layers(sprite)
+  local out = {}
+  for i, l in ipairs(sprite.layers) do out[i] = l end
+  return out
+end
+
 function sprite_cmds.flatten_sprite(params)
   local sprite, err = base.get_sprite()
   if err then return err end
@@ -1904,8 +2342,21 @@ function sprite_cmds.flatten_sprite(params)
   local visible = 0
   for _, l in ipairs(sprite.layers) do if l.isVisible then visible = visible + 1 end end
   if visible == 0 then return base.error_invalid_params("No layer is visible, so there is nothing to flatten") end
-  -- Without visibleOnly Aseprite would also draw the hidden layers.
-  app.command.FlattenLayers { ui = false, visibleOnly = true }
+  app.transaction("Flatten", function()
+    -- A visible group goes with all that is in it: take its hidden layers out first.
+    local function rescue(group)
+      for i = #group.layers, 1, -1 do
+        local l = group.layers[i]
+        if not l.isVisible then l.parent = sprite
+        elseif l.isGroup then rescue(l) end
+      end
+    end
+    for _, l in ipairs(base.top_layers(sprite)) do
+      if l.isGroup and l.isVisible then rescue(l) end
+    end
+    -- Without visibleOnly Aseprite would also draw the hidden layers.
+    app.command.FlattenLayers { ui = false, visibleOnly = true }
+  end)
 
   local hidden = 0
   for _, l in ipairs(sprite.layers) do if not l.isVisible then hidden = hidden + 1 end end
@@ -2240,17 +2691,16 @@ function layer_cmds.duplicate_layer(params)
 
   local before = #base.all_layers(sprite)
   app.layer = layer
-  app.command.DuplicateLayer()
-
-  local new_layer = app.layer
-  if #base.all_layers(sprite) <= before or not new_layer or new_layer == layer then
-    return base.error(-32603, "Aseprite did not duplicate the layer '" .. name .. "'")
-  end
   local new_name = base.optional_string(params, "new_name", nil)
-  if new_name and new_name ~= "" then
-    app.transaction("Rename Duplicated Layer", function()
-      new_layer.name = new_name
-    end)
+  local new_layer
+  app.transaction("Duplicate Layer", function()
+    app.command.DuplicateLayer()
+    new_layer = app.layer
+    if #base.all_layers(sprite) <= before or new_layer == layer then new_layer = nil end
+    if new_layer and new_name and new_name ~= "" then new_layer.name = new_name end
+  end)
+  if not new_layer then
+    return base.error(-32603, "Aseprite did not duplicate the layer '" .. name .. "'")
   end
 
   return base.success({
@@ -2278,6 +2728,12 @@ function layer_cmds.merge_layer_down(params)
       name, below.isGroup and "a group" or "a tilemap layer", below.name))
   end
   local into, before = below.name, #base.all_layers(sprite)
+  local note
+  if not below.isVisible and layer.isVisible then
+    note = "'" .. into .. "' is hidden, so what was on '" .. name .. "' does not show any more. Show it with set_layer_visibility"
+  elseif not layer.isVisible and below.isVisible then
+    note = "'" .. name .. "' was hidden and shows now, as part of '" .. into .. "'"
+  end
 
   app.layer = layer
   app.command.MergeDownLayer()
@@ -2285,7 +2741,7 @@ function layer_cmds.merge_layer_down(params)
     return base.error(-32603, "Aseprite did not merge the layer '" .. name .. "'")
   end
 
-  return base.success({ merged = name, into = into })
+  return base.success({ merged = name, into = into, note = note })
 end
 
 ----------------------------------------------------------------------
@@ -2353,11 +2809,19 @@ function frame_cmds.delete_frame(params)
   end
 
   local n = frame.frameNumber
+  local gone = {}
+  for _, tag in ipairs(sprite.tags) do
+    if tag.fromFrame.frameNumber == n and tag.toFrame.frameNumber == n then gone[#gone + 1] = tag.name end
+  end
   app.transaction("Delete Frame", function()
     sprite:deleteFrame(sprite.frames[n])
   end)
 
-  return base.success({ deleted = n, total_frames = #sprite.frames })
+  return base.success({
+    deleted = n, total_frames = #sprite.frames,
+    removed_tags = #gone > 0 and gone or nil,
+    note = #gone > 0 and "It was the only frame of the tag '" .. table.concat(gone, "', '") .. "', which is gone too" or nil,
+  })
 end
 
 function frame_cmds.set_frame_duration(params)
@@ -2551,6 +3015,7 @@ function cel_cmds.set_cel_position(params)
   app.transaction("Set Cel Position", function()
     cel.position = Point(n.x, n.y)
   end)
+  base.touch(cel)
 
   return base.success({ layer = layer.name, frame = frame_num, x = cel.position.x, y = cel.position.y })
 end
@@ -2574,6 +3039,7 @@ function cel_cmds.set_cel_opacity(params)
   app.transaction("Set Cel Opacity", function()
     cel.opacity = math.floor(opacity + 0.5)
   end)
+  base.touch(cel)
 
   return base.success({ layer = layer.name, frame = frame_num, opacity = cel.opacity })
 end
@@ -2610,6 +3076,12 @@ function cel_cmds.link_cels(params)
   local src = layer:cel(from_frame)
   if not src then
     return base.error(-32001, string.format("No cel at layer '%s' frame %d, so there is nothing to share with the other frames", layer_name, from_frame))
+  end
+
+  local replaced = {}
+  for i = from_frame + 1, to_frame do
+    local c = layer:cel(i)
+    if c and (c.position ~= src.position or not c.image:isEqual(src.image)) then replaced[#replaced + 1] = i end
   end
 
   -- Build the range from a pre-built plain table (index-assigning into
@@ -2666,7 +3138,9 @@ function cel_cmds.link_cels(params)
     to_frame = to_frame,
     linked = linked,
     method = linked and "linked" or "content_copied",
-    note = not linked and "The frames show the same picture now, but each has its own copy: a later change to one does not show in the others" or nil,
+    replaced_frames = #replaced > 0 and replaced or nil,
+    note = not linked and "The frames show the same picture now, but each has its own copy: a later change to one does not show in the others"
+      or #replaced > 0 and "Frames " .. table.concat(replaced, ", ") .. " had a picture of their own here, which is gone (undo brings it back)" or nil,
   })
 end
 
@@ -2951,6 +3425,8 @@ function drawing_cmds.set_image_data(params)
     end
   end)
 
+  base.look(sprite, layer)
+
   return base.success({ width = img.width, height = img.height, offset_x = at.offset_x, offset_y = at.offset_y })
 end
 
@@ -3131,6 +3607,7 @@ function drawing_cmds.replace_color(params)
   end
 
   local replaced, drawn, drawn_list = 0, {}, {}
+  local locked, seen_locked = {}, {}
   -- Honour an active selection: only replace pixels inside it.
   local sel = sprite.selection
   local use_sel = not sel.isEmpty
@@ -3193,6 +3670,10 @@ function drawing_cmds.replace_color(params)
         end
         replaced = replaced + here
         if here > 0 then
+          if not layer.isEditable and not seen_locked[layer.id] then
+            seen_locked[layer.id] = true
+            locked[#locked + 1] = "'" .. layer.name .. "'"
+          end
           -- Frames with their own palette can end up with different colors.
           local got = color_util.drawn_as(sprite, to_color, layer, cel.frameNumber)
           if got and not drawn[got] then
@@ -3204,6 +3685,10 @@ function drawing_cmds.replace_color(params)
       end)
     end
   end)
+  if scope ~= "cel" then
+    base.touched = nil
+    base.unseen = #locked > 0 and table.concat(locked, ", ") .. " is locked in Aseprite, and was changed anyway. Undo if it should stay as it was" or nil
+  end
 
   return base.success({
     from_color = params.from_color,
@@ -4499,6 +4984,7 @@ function tile_util.edit(sprite, layer, frame, col, row, w, h, fn)
   if cel then
     cel.image = img
     if cel.position.x ~= pos.x or cel.position.y ~= pos.y then cel.position = pos end
+    base.touch(cel)
   else
     sprite:newCel(layer, frame, img, pos)
   end
@@ -4896,7 +5382,7 @@ function export_cmds.export_gif(params)
   -- "format doesn't support Layers/Tags" + "GIF Options" dialogs and the
   -- headless MCP call hangs until timeout. The command form with ui=false is
   -- non-interactive.
-  local copy
+  local copy, gif
   app.sprite = sprite
   local ok, msg = pcall(function()
     if scale ~= 1 then
@@ -4908,14 +5394,21 @@ function export_cmds.export_gif(params)
     base.without_format_alert(function()
       app.command.SaveFileCopyAs { ui = false, filename = path }
     end)
+    gif = base.gif_note(copy or sprite)
   end)
-  if copy then copy:close() end
+  if copy then
+    base.shown[copy.id] = nil
+    copy:close()
+  end
   app.sprite = sprite
   if not ok then return base.error(-32603, "GIF export failed: " .. tostring(msg)) end
   local e4 = base.check_saved(path)
   if e4 then return e4 end
 
-  return base.success({ path = path, frames = #sprite.frames, note = note })
+  local answer = { path = path, frames = #sprite.frames, note = note }
+  for i = 1, #sprite.frames do base.mark_shown(sprite, i) end
+  if gif then base.add_note(answer, gif) end
+  return base.success(answer)
 end
 
 function export_cmds.export_tileset(params)
@@ -5139,6 +5632,7 @@ function godot_export.parse_options(params)
     return nil, base.error_invalid_params("scale must be > 0 and <= 64, got " .. base.show(o.scale))
   end
   o.trim = base.optional_bool(params, "trim", false)
+  o.overwrite = base.optional_bool(params, "overwrite", false)
   return o, nil
 end
 
@@ -5183,6 +5677,264 @@ function godot_export.add_warning(result, text)
 end
 
 -- Godot keeps one animation per name; say which ones collide. nil when none do.
+function godot_export.read(path)
+  if not app.fs.isFile(path) then return nil end
+  local f = io.open(path, "rb")
+  if not f then return "" end -- it is there and cannot be read: nothing of ours
+  local text = f:read("a"):gsub("\r\n", "\n")
+  f:close()
+  return text
+end
+
+function godot_export.wont_replace(path, why)
+  return base.error(-32602, "Nothing was exported: " .. path .. " " .. why .. ". Use another name or folder, or overwrite: true to replace the file")
+end
+
+-- Whether the text of a .tres or .tscn has something this extension does not
+-- write there, because it is another resource or was edited in Godot. ours: the
+-- patterns of the lines an export writes. Returns the reason.
+function godot_export.foreign(text, kind, ours)
+  if not text:find("^" .. kind) then return "is something else than this tool writes" end
+  for line in text:gmatch("[^\n]+") do
+    local known = line:find(kind) == 1 or line:find("^%s*$")
+    for _, pattern in ipairs(ours) do known = known or line:find(pattern) end
+    if not known then return "has settings made in Godot that would be lost (" .. line:sub(1, 80) .. ")" end
+  end
+  return nil
+end
+
+-- The same for the tileset of a layer: nil when it is an earlier export of it.
+function godot_export.foreign_tileset(path, layer_name, tw, th)
+  local text = godot_export.read(path)
+  if not text then return nil end
+  local owner = text:match('\nmetadata/aseprite_layer = "([^\n]*)"')
+  if owner and owner ~= godot_export.quote(layer_name) then return "holds the tiles of the layer '" .. owner .. "'" end
+  local w, h = text:match("\ntexture_region_size = Vector2i%((%d+), (%d+)%)")
+  if w and (tonumber(w) ~= tw or tonumber(h) ~= th) then
+    return string.format("holds other tiles (%sx%s pixels, these are %dx%d)", w, h, tw, th)
+  end
+  return godot_export.foreign(text, '%[gd_resource type="TileSet"', { '^%[ext_resource type="Texture2D"',
+    '^%[sub_resource type="TileSetAtlasSource"', "^%[resource%]$", "^texture = ", "^texture_region_size = ", "^%d+:%d+/0 = 0$",
+    "^tile_size = ", "^sources/0 = ", "^metadata/aseprite_layer = ", "^metadata/aseprite_picture = " })
+end
+
+-- An AnimationLibrary: animations no tag has, more than the one frame track.
+function godot_export.foreign_library(path, names, property_path)
+  local text = godot_export.read(path)
+  if not text then return nil end
+  if not text:find('^%[gd_resource type="AnimationLibrary"') then return "is something else than this tool writes" end
+  local mine = {}
+  for _, n in ipairs(names) do mine[godot_export.quote(n)] = true end
+  -- \1 and \2 stand for the escaped characters, so that " always ends a name.
+  local function flat(t) return (t:gsub('\\\\', "\1"):gsub('\\"', "\2")) end
+  local own = {}
+  for n in pairs(mine) do own[flat(n)] = true end
+  for n in flat(text):gmatch('"([^"\n]*)": %a+Resource%(') do
+    if not own[n] then return "also has the animation '" .. n:gsub("\1", "\\"):gsub("\2", '"') .. "', which no tag has" end
+  end
+  if text:find("\ntracks/[1-9]") then return "has tracks made in Godot that would be lost" end
+  local want = '.:' .. godot_export.quote(property_path)
+  for path_of in text:gmatch('\ntracks/0/path = NodePath%("([^\n]*)"%)') do
+    if path_of ~= want then return "animates " .. path_of .. " and not " .. want end
+  end
+  return nil
+end
+
+-- The file a texture path of the .tres means; nil for a res:// path outside of
+-- a project.
+function godot_export.texture_file(tres_path, path)
+  local dir = app.fs.filePath(tres_path)
+  if not path:find("^res://") then return app.fs.joinPath(dir, path) end
+  local root = godot_export.find_project_root(app.fs.normalizePath(dir))
+  return root and app.fs.joinPath(root, path:sub(7)) or nil
+end
+
+-- Text in quotes with every sign but letters, digits and _ as a number, so that
+-- nothing in it is taken for a part of the file.
+function godot_export.plain_strings(text)
+  local function code(c) return string.format("\1%02x", c:byte()) end
+  return (text:gsub("\\(.)", code):gsub('"([^"]*)"', function(t) return '"' .. t:gsub("[^%w_\1]", code) .. '"' end))
+end
+
+-- What a SpriteFrames .tres says, however it is written: Godot sorts the
+-- animations, and writes numbers and ids in its own way. A picture beside the
+-- .tres counts by its name, so both can be moved.
+function godot_export.frames_content(text, tres_path)
+  local ext, subs, resource, section = {}, {}, {}, nil
+  local function inside(t) return godot_export.plain_strings('"' .. t .. '"'):sub(2, -2) end
+  for line in text:gmatch("[^\n]+") do
+    local kind, rest = line:match("^%[([%a_]+)(.*)%]%s*$")
+    if kind == "ext_resource" then
+      local path, id = rest:match(' path="(.*)" id="([^"]*)"')
+      if path then
+        local file = godot_export.texture_file(tres_path, path)
+        local beside = file and autosync.same_path(app.fs.filePath(file), app.fs.filePath(tres_path))
+        ext[inside(id)] = godot_export.plain_strings('"' .. (beside and app.fs.fileName(file) or path) .. '"')
+      end
+      section = nil
+    elseif kind == "sub_resource" then
+      section = { line:match(' type="[^"]*"') }
+      subs[inside(line:match(' id="([^"]*)"') or "")] = section
+    elseif kind == "resource" then section = resource
+    elseif kind == "gd_resource" then section = nil
+    elseif section and not line:find("^metadata/aseprite_export = ") and not line:find("^metadata/aseprite_picture = ") then section[#section + 1] = line end
+  end
+  local function flat(lines)
+    local t = godot_export.plain_strings(table.concat(lines, "\n")):gsub("%s+", ""):gsub("%d+%.%d+", function(n) return string.format("%.3f", tonumber(n)) end)
+    return (t:gsub('ExtResource%("([^"]*)"%)', function(id) return "<" .. (ext[id] or "?") .. ">" end))
+  end
+  for id, lines in pairs(subs) do table.sort(lines); subs[id] = "{" .. flat(lines) .. "}" end
+  local all = flat(resource):gsub('SubResource%("([^"]*)"%)', function(id) return subs[id] or "?" end)
+  return (all:gsub("animations=(%b[])", function(list)
+    local each = {}
+    local between = list:gsub("%b{}", function(a) each[#each + 1] = a; return "" end)
+    table.sort(each)
+    return "animations=" .. between .. table.concat(each, ",")
+  end, 1))
+end
+
+function godot_export.mark(content)
+  local h = -3750763034362895579 -- FNV-1a, 64 bit
+  for i = 1, #content do h = (h ~ content:byte(i)) * 1099511628211 end
+  return string.format("%016x", h)
+end
+
+-- Whether the .tres is as an export wrote it; nil when it does not say
+-- (made before 1.3.4, or by something else).
+function godot_export.untouched(text, tres_path)
+  local mark = text:match('\nmetadata/aseprite_export = "(%x+)"')
+  if not mark then return nil end
+  return mark == godot_export.mark(godot_export.frames_content(text, tres_path))
+end
+
+-- A number for the pixels of an RGB picture, with the colors of clear ones: some
+-- put colors there against dark edges.
+function godot_export.picture_mark(img)
+  if img.colorMode ~= ColorMode.RGB then return nil end
+  local h, bytes, unpack = -3750763034362895579, img.bytes, string.unpack
+  local row = #bytes // img.height
+  for y = 0, img.height - 1 do
+    local stop = y * row + img.width * 4
+    for i = y * row + 1, stop - 7, 8 do
+      h = (h ~ unpack("<i8", bytes, i)) * 1099511628211
+      h = h ~ (h >> 32)
+    end
+    if img.width % 2 == 1 then
+      h = (h ~ unpack("<I4", bytes, stop - 3)) * 1099511628211
+      h = h ~ (h >> 32)
+    end
+  end
+  return string.format("%dx%d-%016x", img.width, img.height, h)
+end
+
+-- What is known of the picture an export replaces: nil when nothing is lost
+-- (none there, the same as img, or as the last export wrote it), "changed", or
+-- "unknown" when the .tres (its text) does not say, as before 1.3.4.
+function godot_export.old_picture(tres, png_path, img)
+  if not app.fs.isFile(png_path) then return nil end
+  local there = base.load_rgb(png_path)
+  if not there then return "changed" end
+  local mark, now = tres and tres:match('\nmetadata/aseprite_picture = "([%w-]+)"'), godot_export.picture_mark(there)
+  if mark == now or now == godot_export.picture_mark(img) then return nil end
+  if mark then return "changed" end
+  return not there:isEqual(img) and "unknown" or nil
+end
+
+function godot_export.picture_line(img)
+  local mark = godot_export.picture_mark(img)
+  return mark and string.format('metadata/aseprite_picture = "%s"\n', mark) or ""
+end
+
+function base.copy_file(from, to)
+  local f = io.open(from, "rb")
+  local data = f and f:read("a")
+  if f then f:close() end
+  local out = data and io.open(to, "wb")
+  if not out then return false end
+  local ok = out:write(data)
+  return out:close() and ok and true or false
+end
+
+-- Before a SpriteFrames .tres is replaced: when the one that is there has
+-- animations not among names (made in Godot, or their tag has another name
+-- now), or was changed after its export and is not the same as the new one, it is kept
+-- beside the new one, with its picture (png_path, when that is replaced too).
+-- The same when only the picture was changed (picture: see old_picture).
+-- Returns the warning, or nil and an error when it cannot be kept.
+function godot_export.keep_old(path, new_text, names, png_path, overwrite, picture)
+  local text = godot_export.read(path)
+  if not text or not text:find('^%[gd_resource type="SpriteFrames"') then return nil, nil end
+  local mine, gone = {}, {}
+  for _, n in ipairs(names) do mine[godot_export.quote(n)] = true end
+  for n in text:gmatch('"name": &"([^\n]-)",?\r?\n?%s*"speed"') do
+    if not mine[n] then gone[#gone + 1] = "'" .. n .. "'" end
+  end
+  local file, why = app.fs.fileName(path), nil
+  if #gone > 0 then
+    why = string.format("The old %s also had the animation %s, which no tag has now, so the new file does not have it", file, table.concat(gone, ", "))
+  elseif godot_export.frames_content(text, path) ~= godot_export.frames_content(new_text, path) then
+    local untouched = godot_export.untouched(text, path)
+    if not untouched then
+      why = string.format(untouched == false and "The old %s was changed after it was exported" or "The old %s may have been changed after it was exported (version 1.3.4 is the first that can tell)", file)
+        .. ". Speed, loop, frames and texture are as in the sprite again, also where they were changed in Godot"
+    end
+  end
+  local pic_why = png_path and godot_export.picture_why(png_path, picture)
+  if why and picture == "changed" then why = why .. ". " .. pic_why end
+  why = why or pic_why
+  if not why then return nil, nil end
+  return godot_export.keep_files(path, png_path, why, overwrite)
+end
+
+function godot_export.picture_why(png_path, picture)
+  if not picture then return nil end
+  return string.format(picture == "changed" and "The old %s was changed after it was exported" or "The old %s may have been changed after it was exported (version 1.3.4 is the first that can tell)",
+    app.fs.fileName(png_path)) .. ". The new one is as in the sprite"
+end
+
+function godot_export.keep_files(path, png_path, why, overwrite)
+  if png_path and not app.fs.isFile(png_path) then png_path = nil end
+  local function free(p) return not app.fs.isFile(p) and not app.fs.isDirectory(p) end
+  local ending = ".bak"
+  for n = 2, 1000 do
+    if free(path .. ending) and (not png_path or free(png_path .. ending)) then break end
+    ending = ".bak" .. n
+  end
+  local kept = path .. ending
+  if base.copy_file(path, kept) and (not png_path or base.copy_file(png_path, png_path .. ending)) then
+    return why .. ". The old file is kept as " .. kept .. (png_path and ", its picture as " .. app.fs.fileName(png_path) .. ending or ""), nil
+  end
+  if overwrite then return why .. ". It could not be kept and is gone", nil end
+  return nil, base.error(-32603, "Nothing was exported. " .. why .. ", and a copy of the old file cannot be written to " .. kept .. ". Use another name or folder, or overwrite: true to replace it without a copy")
+end
+
+-- Why a picture, or the .tres beside it (its text, or nil), is no earlier
+-- export of these files. known: the picture is one, or there is none. Returns
+-- the path and the reason, or nil.
+function godot_export.foreign_picture(tres_path, tres, png_path, res_path, img, kind, known)
+  if tres then
+    local name, other = app.fs.fileName(png_path), false
+    for path in tres:gmatch('\n%[ext_resource [^\n]*path="([^\n]*)" id="') do
+      path = path:gsub('\\(.)', "%1")
+      if path == res_path then return nil end
+      local file = godot_export.texture_file(tres_path, path)
+      if file and autosync.same_path(file, png_path) then return nil end
+      -- Where there is no such file, both have been moved here.
+      if file and app.fs.isFile(file) then other = true
+      elseif not other and app.fs.fileName(path) == name then
+        local dir = path:match("^res://(.+)/[^/]*$")
+        if file or not dir or png_path:gsub("\\", "/"):lower():find("/" .. dir:lower() .. "/" .. name:lower(), 1, true) then return nil end
+      end
+    end
+    if known and not other then return nil end
+    return tres_path, "is a " .. kind .. " of another picture"
+  end
+  if not app.fs.isFile(png_path) then return nil end
+  local there = base.load_rgb(png_path)
+  if there and there:isEqual(img) then return nil end
+  return png_path, "is another picture, not an earlier export (it has no .tres beside it)"
+end
+
 function godot_export.name_warnings(names)
   local count, out = {}, {}
   for _, name in ipairs(names) do
@@ -5369,7 +6121,7 @@ end
 -- NO "region" key. Regions come from AtlasTexture sub-resources (one per
 -- distinct region/margin). Animation names are StringNames (&"name") and
 -- per-frame "duration" is a multiplier of the animation's "speed" (FPS).
-local function generate_tres(texture_res_path, anim_data)
+local function generate_tres(texture_res_path, anim_data, tres_path)
   local tex_id = "1_tex"
 
   local sub_lines = {}
@@ -5434,7 +6186,9 @@ local function generate_tres(texture_res_path, anim_data)
   lines[#lines + 1] = '[resource]'
   lines[#lines + 1] = 'animations = [' .. table.concat(anim_entries, ", ") .. ']'
 
-  return table.concat(lines, "\n") .. "\n"
+  -- So that the next export knows whether the file was changed since.
+  local text = table.concat(lines, "\n") .. "\n"
+  return text .. string.format('metadata/aseprite_export = "%s"\n', godot_export.mark(godot_export.frames_content(text, tres_path)))
 end
 
 -- Default output base name for a sprite.
@@ -5470,8 +6224,6 @@ function godot_export.write(sprite, opts)
 
   local anim_data, sheet, build_err = godot_export.build(sprite, opts, true)
   if build_err then return nil, build_err end
-  err = base.check_writable(tres_path) or base.save_image(sprite, sheet, png_path)
-  if err then return nil, err end
 
   -- Texture reference: explicit res:// path > path inside the detected Godot
   -- project (project.godot found above output_dir) > fallback.
@@ -5484,8 +6236,31 @@ function godot_export.write(sprite, opts)
       res_path = "res://" .. name .. ".png"
     end
   end
+  local tres = godot_export.read(tres_path)
+  local picture = godot_export.old_picture(tres, png_path, sheet)
+  if not opts.overwrite then
+    if tres and not tres:find('^%[gd_resource type="SpriteFrames"') then
+      return nil, godot_export.wont_replace(tres_path, "is no SpriteFrames resource")
+    end
+    local other, why = godot_export.foreign_picture(tres_path, tres, png_path, res_path, sheet, "SpriteFrames",
+      tres and godot_export.untouched(tres, tres_path) and not picture)
+    if other then return nil, godot_export.wont_replace(other, why) end
+    local layout = opts.write_json ~= false and godot_export.read(json_path)
+    if layout and not layout:find('"sheet_width"', 1, true) then
+      return nil, godot_export.wont_replace(json_path, "is no sheet layout")
+    end
+  end
+  err = base.check_writable(tres_path) or base.check_writable(png_path)
+  if err then return nil, err end
+  local names = {}
+  for i, a in ipairs(anim_data.animations) do names[i] = a.name end
+  local tres_text = generate_tres(res_path, anim_data, tres_path) .. godot_export.picture_line(sheet)
+  local old_kept, keep_err = godot_export.keep_old(tres_path, tres_text, names, png_path, opts.overwrite, picture)
+  if keep_err then return nil, keep_err end
+  err = base.save_image(sprite, sheet, png_path)
+  if err then return nil, err end
 
-  local ok, werr = base.write_text_file(tres_path, generate_tres(res_path, anim_data))
+  local ok, werr = base.write_text_file(tres_path, tres_text)
   if not ok then return nil, werr end
 
   local json_written, json_error = false, nil
@@ -5500,8 +6275,8 @@ function godot_export.write(sprite, opts)
     end
   end
 
-  local frames_out, names = 0, {}
-  for i, a in ipairs(anim_data.animations) do frames_out = frames_out + #a.frames; names[i] = a.name end
+  local frames_out = 0
+  for _, a in ipairs(anim_data.animations) do frames_out = frames_out + #a.frames end
   local result = {
     png_path = png_path,
     json_path = json_written and json_path or nil,
@@ -5523,6 +6298,7 @@ function godot_export.write(sprite, opts)
     warnings = godot_export.name_warnings(names),
   }
   godot_export.add_warning(result, json_error)
+  godot_export.add_warning(result, old_kept)
   return result, nil
 end
 
@@ -5561,8 +6337,14 @@ function godot_cmds.export_atlas_texture(params)
   end
 
   local exported = {}
-  local name_of = base.file_namer()
-  for _, slice in ipairs(sprite.slices) do
+  local name_of, paths = base.file_namer(), {}
+  for i, slice in ipairs(sprite.slices) do
+    paths[i] = app.fs.joinPath(output_dir, name_of(slice.name) .. ".tres")
+    local there = not base.optional_bool(params, "overwrite", false) and godot_export.read(paths[i])
+    local why = there and godot_export.foreign(there, '%[gd_resource type="AtlasTexture"', { '^%[ext_resource type="Texture2D"', "^%[resource%]$", "^atlas = ", "^region = " })
+    if why then return godot_export.wont_replace(paths[i], why) end
+  end
+  for i, slice in ipairs(sprite.slices) do
     local b = slice.bounds
     local content = string.format(
       '[gd_resource type="AtlasTexture" load_steps=2 format=3]\n\n' ..
@@ -5572,7 +6354,7 @@ function godot_cmds.export_atlas_texture(params)
       'region = Rect2(%d, %d, %d, %d)\n',
       godot_export.quote(texture_path), b.x, b.y, b.width, b.height
     )
-    local tres_path = app.fs.joinPath(output_dir, name_of(slice.name) .. ".tres")
+    local tres_path = paths[i]
     local ok, werr = base.write_text_file(tres_path, content)
     if not ok then
       if #exported > 0 then werr.error.message = string.format("%s (%d of %d slices were exported before that)", werr.error.message, #exported, #sprite.slices) end
@@ -5631,6 +6413,10 @@ function godot_cmds.export_9patch_for_godot(params)
   )
 
   local scene_path = app.fs.joinPath(output_dir, base.file_namer()(slice_name) .. "_9patch.tscn")
+  local there = not base.optional_bool(params, "overwrite", false) and godot_export.read(scene_path)
+  local why = there and godot_export.foreign(there, "%[gd_scene ", { '^%[ext_resource type="Texture2D"', '^%[node name="[^\n]*" type="NinePatchRect"[^\n]*%]$',
+    "^texture = ", "^region_rect = ", "^patch_margin_%a+ = " })
+  if why then return godot_export.wont_replace(scene_path, why) end
   local ok, werr = base.write_text_file(scene_path, content)
   if not ok then return werr end
 
@@ -5675,6 +6461,12 @@ function godot_cmds.export_tileset_for_godot(params)
   if autosync.same_path(img_path, sprite.filename) then
     return base.error(-32602, "Nothing was exported: the atlas would overwrite " .. img_path .. ", the file this sprite was opened from")
   end
+  if not base.optional_bool(params, "overwrite", false) then
+    local why = godot_export.foreign_tileset(tres_path, layer_name, tw, th)
+    if why then
+      return godot_export.wont_replace(tres_path, why)
+    end
+  end
   -- Explicit res:// texture path > the Godot project around output_dir > its root.
   local texture_res = base.optional_string(params, "texture_path", nil) or godot_export.res_path_for(img_path) or ("res://" .. name .. ".png")
 
@@ -5699,7 +6491,19 @@ function godot_cmds.export_tileset_for_godot(params)
       placed = placed + 1
     end
   end
-  local e6 = base.save_image(sprite, out_img, img_path)
+  local overwrite, old_kept, keep_err = base.optional_bool(params, "overwrite", false), nil, nil
+  local tres = godot_export.read(tres_path)
+  local picture = godot_export.old_picture(tres, img_path, out_img)
+  if not overwrite then
+    local other, why = godot_export.foreign_picture(tres_path, tres, img_path, texture_res, out_img, "TileSet",
+      tres and tres:find("\nmetadata/aseprite_layer = ", 1, true) and not picture)
+    if other then return godot_export.wont_replace(other, why) end
+  end
+  if tres and picture then
+    old_kept, keep_err = godot_export.keep_files(tres_path, img_path, godot_export.picture_why(img_path, picture), overwrite)
+    if keep_err then return keep_err end
+  end
+  local e6 = base.check_writable(tres_path) or base.save_image(sprite, out_img, img_path)
   if e6 then return e6 end
 
   -- A usable Godot 4 TileSet stores its tiles in a TileSetAtlasSource sub-
@@ -5718,11 +6522,12 @@ function godot_cmds.export_tileset_for_godot(params)
     '%s\n\n' ..
     '[resource]\n' ..
     'tile_size = Vector2i(%d, %d)\n' ..
-    'sources/0 = SubResource("TileSetAtlasSource_0")\n',
+    'sources/0 = SubResource("TileSetAtlasSource_0")\n' ..
+    'metadata/aseprite_layer = "%s"\n',
     godot_export.quote(texture_res), tw, th,
     table.concat(tile_entries, "\n"),
-    tw, th
-  )
+    tw, th, godot_export.quote(layer_name)
+  ) .. godot_export.picture_line(out_img)
 
   local ok, werr = base.write_text_file(tres_path, tres_content)
   if not ok then return werr end
@@ -5735,6 +6540,7 @@ function godot_cmds.export_tileset_for_godot(params)
     atlas_columns = cols,
     tile_width = tw,
     tile_height = th,
+    warnings = old_kept and { old_kept } or nil,
   })
 end
 
@@ -5766,14 +6572,21 @@ function godot_cmds.generate_spriteframes_tres(params)
   -- export_for_godot / export_sprite_sheet produced with the same options.
   local anim_data, _, berr = godot_export.build(sprite, opts, false)
   if berr then return berr end
-  local tres_content = generate_tres(texture_path, anim_data)
-
-  local ok, werr = base.write_text_file(output_path, tres_content)
-  if not ok then return werr end
+  local tres_content = generate_tres(texture_path, anim_data, output_path)
 
   local names = {}
   for i, a in ipairs(anim_data.animations) do names[i] = a.name end
-  return base.success({
+  local there = godot_export.read(output_path)
+  tres_content = tres_content .. (there and there:match('\n(metadata/aseprite_picture = "[%w-]+"\n)') or "") -- the picture stays as it is
+  if there and not opts.overwrite and not there:find('^%[gd_resource type="SpriteFrames"') then
+    return godot_export.wont_replace(output_path, "is no SpriteFrames resource")
+  end
+  local old_kept, keep_err = godot_export.keep_old(output_path, tres_content, names, nil, opts.overwrite)
+  if keep_err then return keep_err end
+  local ok, werr = base.write_text_file(output_path, tres_content)
+  if not ok then return werr end
+
+  local result = {
     output_path = output_path,
     animations = #anim_data.animations,
     sheet_width = anim_data.sheet_width,
@@ -5781,7 +6594,9 @@ function godot_cmds.generate_spriteframes_tres(params)
     columns = anim_data.columns,
     rows = anim_data.rows,
     warnings = godot_export.name_warnings(names),
-  })
+  }
+  godot_export.add_warning(result, old_kept)
+  return base.success(result)
 end
 
 -- Resolve "<godot_project_path>/<target_dir>" and the matching res:// dir.
@@ -5861,6 +6676,7 @@ function godot_cmds.batch_export_for_godot(params)
     if werr then
       failed = failed + 1
       first_error = first_error or werr
+      base.shown[sprite.id] = nil
     end
     exported[#exported + 1] = {
       sprite = sprite.filename,
@@ -6451,6 +7267,7 @@ function template_cmds.create_character_template(params)
       sprite.frames[i].duration = 0.1
     end
   end)
+  app.frame = 1
 
   local tag_info = {}
   for i, tag in ipairs(sprite.tags) do
@@ -6496,6 +7313,7 @@ function template_cmds.create_tileset_template(params)
 
     local grid_layer = sprite:newLayer()
     grid_layer.name = "grid"
+    base.mark_helper(grid_layer)
     grid_layer.opacity = 60
 
     local grid_color = app.pixelColor.rgba(255, 255, 255, 80)
@@ -6505,6 +7323,7 @@ function template_cmds.create_tileset_template(params)
     for row = 1, rows - 1 do img:clear(Rectangle(0, row * tile_size, width, 1), grid_color) end
     sprite:newCel(grid_layer, 1, img, Point(0, 0))
   end)
+  app.layer = sprite.layers[1]
 
   return base.success({
     tile_size = tile_size,
@@ -6871,6 +7690,11 @@ function advanced_cmds.get_animation_preview(params)
   })
 end
 
+function base.slices_note(sprite)
+  local n = #sprite.slices
+  return string.format("%d slice%s kept the old place on the canvas and may not fit the picture now. Check with get_slices", n, n > 1 and "s" or "")
+end
+
 -- 5. flip_sprite
 function advanced_cmds.flip_sprite(params)
   local sprite, err = base.get_sprite()
@@ -6913,17 +7737,20 @@ function advanced_cmds.flip_sprite(params)
   local left_out = 0
   app.transaction("Flip " .. scope .. " " .. direction, function()
     for _, cel in ipairs(cels) do
-      if not base.flip_cel(sprite, cel, direction, scope == "cel") then left_out = left_out + 1 end
+      if not base.flip_cel(sprite, cel, direction, scope == "cel") then left_out = left_out + 1
+      elseif scope ~= "sprite" then base.touch(cel) end
     end
   end)
   if left_out == #cels then
     return base.error_invalid_params("Nothing was flipped: the tilemap does not fit its tile grid on the other side of the canvas")
   end
 
-  return base.success({
+  local answer = {
     direction = direction, scope = scope, cels_flipped = #cels - left_out,
     note = left_out > 0 and string.format("%d tilemap cels were left out: they do not fit their tile grid on the other side of the canvas", left_out) or nil,
-  })
+  }
+  if scope == "sprite" and #sprite.slices > 0 then base.add_note(answer, base.slices_note(sprite)) end
+  return base.success(answer)
 end
 
 -- 6. rotate_sprite
@@ -6964,6 +7791,7 @@ function advanced_cmds.rotate_sprite(params)
     angle = angle,
     new_width = sprite.width,
     new_height = sprite.height,
+    note = #sprite.slices > 0 and base.slices_note(sprite) or nil,
   })
 end
 
@@ -7041,6 +7869,7 @@ function advanced_cmds.shift_cel(params)
     cel.image = img
     if cel.position.x ~= ox or cel.position.y ~= oy then cel.position = Point(ox, oy) end
   end)
+  base.touch(cel)
 
   return base.success({ dx = n.dx, dy = n.dy, wrap = wrap, note = note })
 end
@@ -7119,14 +7948,18 @@ function advanced_cmds.load_reference_image(params)
   local rgb, e3 = base.load_rgb(path)
   if e3 then return e3 end
 
+  local old_layer = app.layer
   app.transaction("Load Reference Image", function()
     local ref_layer = sprite:newLayer()
     ref_layer.name = name
+    base.mark_helper(ref_layer)
     ref_layer.opacity = opacity
     sprite:newCel(ref_layer, 1, base.from_rgb(sprite, rgb, ref_layer, 1), Point(0, 0))
     ref_layer.isEditable = false
     ref_layer.stackIndex = sprite.layers[1].isBackground and 2 or 1
   end)
+  -- What is drawn next without a layer name belongs on the art, not on the reference.
+  if old_layer then app.layer = old_layer end
 
   return base.success({
     layer_name = name,
@@ -7209,6 +8042,10 @@ function advanced_cmds.generate_animation_player_tres(params)
 
   local content = table.concat(lines, "\n") .. "\n"
 
+  if not base.optional_bool(params, "overwrite", false) then
+    local why = godot_export.foreign_library(output_path, anim_names, property_path)
+    if why then return godot_export.wont_replace(output_path, why) end
+  end
   local ok, werr = base.write_text_file(output_path, content)
   if not ok then return werr end
 
@@ -7758,6 +8595,7 @@ function godot_cmds.enable_godot_autosync(params)
     scale = opts.scale,
     trim = opts.trim,
     write_json = base.optional_bool(params, "write_json", false),
+    overwrite = opts.overwrite or nil,
     enabled = true,
   }
   local list = autosync.entries()
@@ -8141,6 +8979,11 @@ end
 ----------------------------------------------------------------------
 -- JSON-RPC dispatch
 ----------------------------------------------------------------------
+local EXPORTS = {
+  export_png = true, export_gif = true, export_sprite_sheet = true, export_tags_as_sheets = true,
+  export_for_godot = true, sync_to_godot_project = true, batch_export_for_godot = true, enable_godot_autosync = true,
+}
+
 local function dispatch(method, params)
   if method == "ping" then
     return { method = "pong" }
@@ -8181,6 +9024,7 @@ local function dispatch(method, params)
   end
 
   color_util.frame = app.frame and app.frame.frameNumber or nil
+  base.touched, base.unseen, base.shown = nil, nil, {}
   local ok, result = pcall(handler, params or {})
   if not ok then
     if type(result) == "table" and result.answer then return result.answer end
@@ -8192,6 +9036,24 @@ local function dispatch(method, params)
     }
   end
 
+  local answer = type(result) == "table" and result.result
+  if type(answer) == "table" then
+    if base.touched then
+      local frames = {}
+      for n in pairs(base.touched) do frames[#frames + 1] = n end
+      table.sort(frames)
+      answer.linked_frames = frames
+      base.add_note(answer, "The cels of frames " .. table.concat(frames, ", ") .. " are linked, so all of them changed. To change one frame only, undo, write its picture back with get_image_data and set_image_data (that ends its link) and try again")
+    end
+    if base.unseen then base.add_note(answer, base.unseen) end
+    if answer.initial_export and answer.initial_export.ok == false then base.shown = {} end -- nothing was written
+    if EXPORTS[method] or (method == "save_sprite" and answer.autosync) then
+      local names = base.visible_helpers()
+      if #names > 0 then
+        base.add_note(answer, "The helper layer " .. table.concat(names, ", ") .. " is visible, so it is part of the exported pictures. Hide it with set_layer_visibility and export again if it should not be")
+      end
+    end
+  end
   return result
 end
 
@@ -8217,7 +9079,8 @@ local function on_message(msg_data)
       local a, b, c = v:match("(%d+)%.(%d+)%.(%d+)")
       return a * 1000000 + b * 1000 + c
     end
-    if number(need) <= number(VERSION) then method = plain end
+    -- 1.3.4 brought overwrite; VERSION changes only with the release.
+    if number(need) <= math.max(number(VERSION), number("1.3.4")) then method = plain end
   end
   local params = request.params or {}
   local id = request.id

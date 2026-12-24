@@ -60,7 +60,9 @@ Get the complete package with the MCP server at:
 
 Tested on Windows 11 with Aseprite 1.3.18.6. Version 1.3.2 was also tested on Linux. macOS has not been tested.
 
-Update the extension and the server together. See [CHANGELOG.md](CHANGELOG.md).
+Update the extension and the server together: only the 1.3.4 extension can refuse to replace a file. See [CHANGELOG.md](CHANGELOG.md).
+
+**Too many permission windows?** Exporting to Godot again reads the old files first, so Aseprite can ask about ten times. Choose "Don't ask me again … for any file in this directory" in the window and it asks less.
 
 ## Godot Integration
 
@@ -72,9 +74,9 @@ Works alongside [Godot MCP Pro](https://godot-mcp.abyo.net/) for a complete AI-d
 
 ## Related Projects
 
-- [Godot MCP Pro](https://godot-mcp.abyo.net/) — AI-powered Godot development (203 tools)
-- [Tiled MCP Pro](https://tiled-mcp-pro.abyo.net/) — AI-powered tile map editing (122 tools)
+- [Godot MCP Pro](https://godot-mcp.abyo.net/) — AI-powered Godot development
+- [Tiled MCP Pro](https://tiled-mcp-pro.abyo.net/) — AI-powered tile map editing (105 tools)
 
 ## License
 
-MIT
+MIT (this extension repository). The MCP server in the paid package has its own proprietary license.

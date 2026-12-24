@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.3.4 (2026-12-24)
+
+This version is about work that got lost, or changed, without a word in the answer. Update both parts (extension and server).
+
+### Changed — calls that worked before and are refused now
+- **The Godot exports no longer replace files that are not theirs.** `export_for_godot`, `sync_to_godot_project`, `batch_export_for_godot` and the auto-sync refuse to write over a PNG that is another picture and has no `.tres` beside it, a `.tres` that is no SpriteFrames or belongs to another picture, and a `.json` that is no sheet layout. Exporting again over an earlier export works as before.
+- **`export_tileset_for_godot` refuses to replace a `.tres` with the tiles of another layer or another tile size, or with settings made in Godot** such as collisions and terrains, and to replace a PNG that is another picture. Before, a second export without `name` replaced the first, and collisions were gone.
+- `generate_animation_player_tres` refuses when the file also has animations no tag has, more tracks, a track for another property, or is another kind of resource. `generate_spriteframes_tres` refuses over another kind of resource. `export_atlas_texture` and `export_9patch_for_godot` refuse over files edited in Godot.
+- **All of these take `overwrite: true` (new) to replace the file anyway.** The error names the file, the reason and this option. A file that Godot has only saved again is not refused. With an older extension, a call with `overwrite` is refused, and the answer to one without it says that nothing is protected (`extension_outdated`).
+- `close_sprite` refuses when the sprite has unsaved changes and the copy described below cannot be written.
+
+### Changed — other results than before
+- **`close_sprite` keeps unsaved changes.** They used to be gone for good. Now a full copy is written to the temporary folder first, and the answer says where (`unsaved_copy`). The same happens when the file is saved but its type cannot hold everything, such as layers in a PNG. The copies are not deleted automatically.
+- **Drawing no longer follows the settings for drawing by hand.** With symmetry, snap to grid or tiled mode switched on, `draw_rect`, `draw_line`, `draw_ellipse`, `draw_brush_stroke` and `flood_fill` drew in other places than asked, and the options of the paint bucket changed what `flood_fill` filled. Your settings are the same afterwards.
+- **`flatten_sprite` keeps hidden layers that are in visible groups.** They were deleted.
+- **A SpriteFrames `.tres` that you changed is kept before it is replaced:** as `.tres.bak`, with its picture as `.png.bak`. This happens when the new file lacks animations the old one had (made in Godot, or the tag was renamed), and when the old file was changed after its export, for example a speed. A file Godot has only saved again is not copied. `warnings` says so. Nothing is exported when the old file cannot be kept. Files exported before 1.3.4 do not say whether they were changed, so they are copied once when the new content differs.
+- **An exported PNG that you painted on is kept as well** (`export_for_godot`, `export_tileset_for_godot` and the other Godot exports that write a sheet): the picture and its `.tres` are copied to `.bak` before they are replaced, and `warnings` says so. To compare, the export reads the old files first, so Aseprite asks for access more often (see *Not changed / limits*).
+- `load_reference_image` and `create_tileset_template` no longer leave their helper layer active, so the next drawing without a layer name does not land on the reference picture.
+- `duplicate_layer` with a new name is one undo step. `create_character_template` leaves frame 1 active, not frame 14.
+- Exported tilesets and SpriteFrames have two more lines: `metadata/aseprite_picture` in both, `metadata/aseprite_layer` in tilesets and `metadata/aseprite_export` in SpriteFrames.
+
+### Added — the answer now says it
+The result of these calls is the same as before; the answer tells the AI what else happened and what to do.
+- **Linked cels:** a change to one cel changes every linked frame. The answer lists them (`linked_frames`) and says how to change one frame only.
+- **`save_sprite` to PNG, GIF and other picture files** lists what is not in the file (`not_saved`): layers, hidden layers, tags, slices, tilemaps, half-transparent pixels (GIF), the times of the frames, exact colors (GIF, JPEG and others). A copy (without `rename`) says in `note` when its colors are not the same.
+- GIF: frame times that are rounded to 10 ms, half-transparent pixels that become solid or clear, colors that change (more than 256 in a frame, or nearly the same).
+- Exports: a helper layer of `load_reference_image` or `create_tileset_template` is in the exported picture (layers made with this version).
+- Drawing: a selection cut the drawing off (`only_selection`); the tile drawn on is used in more cells, also of other layers with the same tileset (`shared_tile_cells`); the layer is hidden or locked.
+- `open_sprite`: the file is open already (`already_open`). `link_cels`: pictures that were replaced (`replaced_frames`). `delete_frame`: tags that went with it (`removed_tags`). `merge_layer_down`: a hidden layer was involved. `flip_sprite` and `rotate_sprite`: slices stayed where they were. `resize_sprite`: tiles that do not scale to whole pixels. `save_sprite` with `rename`: the auto-sync does not follow.
+
+### License
+- The MCP server's license label now matches its commercial terms: proprietary, see `LICENSE`. The Aseprite extension stays MIT. Copies of earlier versions are not affected.
+
+### Not changed / limits
+- Exporting a SpriteFrames `.tres` again still sets the speed and loop of an animation back to those of its tag, also when they were edited in Godot. The answer says so now, and the old file is kept (see above).
+- With a 1.3.3 or older Aseprite extension, a Godot export without `overwrite` still replaces a file of the same name, also another picture, and the answer says so only afterwards. Install the extension of this version as well: only it can refuse.
+- **More permission prompts when you export to Godot again.** Without a remembered permission, a second export asked 9 times in our test (6 to read, 3 to write), and 13 times when the `.tres` had been edited; the first one asked 3 times. Choose "Don't ask me again ... for any file in this directory" in the prompt, or give the extension full access. When you deny, the old files stay as they are.
+- When the auto-sync stops because another picture is in the way, Aseprite shows nothing. `get_godot_autosync_status` has the error.
+- Not noticed, as in 1.3.3: in a sheet exported before 1.3.4, an edit that only changed the color of fully transparent pixels; frames with the same picture that a WebP file joins into one, with their times; a line named `metadata/aseprite_picture` or `metadata/aseprite_export` that you added to an AtlasTexture inside a SpriteFrames `.tres`.
+
+### Verified / not verified
+- Verified on Windows 11 with Aseprite 1.3.18.6 (built from source), with and without its window: more than 1290 checks that call all 129 tools and compare the answers with the real sprite, pixels and files. More than 90 of them fail with the 1.3.3 extension. The Godot files were loaded and saved again in Godot 4.5.1 (also in its editor), then exported again. The permission prompts, saving with Ctrl+S while the auto-sync is on, and undo were also checked one by one in the window.
+- **Not verified:** macOS and Linux, and other Aseprite versions.
+
 ## v1.3.3 (2026-12-16)
 
 Every one of the 129 tools was called with good and bad input, and its answer was compared with what had really happened to the sprite, its pixels and the files. Wherever the two differed, the tool was fixed: it now does what it says, or says what it did. Update both parts (extension and server).
