@@ -58,9 +58,9 @@ Get the complete package with the MCP server at:
 - **[itch.io](https://y1uda.itch.io/aseprite-mcp-pro)** ($10 once, updates included)
 - **[BOOTH](https://abyo-software.booth.pm/items/9326319)** (¥1,500)
 
-Tested on Windows 11 with Aseprite 1.3.18.6. Version 1.3.2 was also tested on Linux. macOS has not been tested.
+Tested with the official Aseprite 1.3.18.7 on Windows 11, Linux (Ubuntu 22.04) and macOS (Apple silicon).
 
-Update the extension and the server together: only the 1.3.4 extension can refuse to replace a file. See [CHANGELOG.md](CHANGELOG.md).
+Update the extension and the server together: only the extension from 1.3.4 on can refuse to replace a file. See [CHANGELOG.md](CHANGELOG.md).
 
 **Too many permission windows?** Exporting to Godot again reads the old files first, so Aseprite can ask about ten times. Choose "Don't ask me again … for any file in this directory" in the window and it asks less.
 

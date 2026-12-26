@@ -53,7 +53,7 @@ local RECONNECT_INTERVAL_MS = 3000
 -- If no message (incl. server pings) arrives within this window, treat the
 -- connection as dead and force a reconnect even if no CLOSE/ERROR event fired.
 local STALE_SECONDS = 20
-local VERSION = "1.3.4"
+local VERSION = "1.3.5"
 
 -- State
 local ws = nil
@@ -9175,10 +9175,14 @@ local network_denied = false
 --   came back as a second connection, the server replaced the live one with
 --   it, and the two kept knocking each other off (the reported
 --   connect/disconnect loop). The plugin is the only reconnect authority now;
---   the built-in one is pushed far out (see WS_AUTO_RECONNECT_WAIT_S).
+--   a dropped socket is closed at once, and an OPEN it still sends is ignored.
+--   The wait of the built-in one must stay SHORT: close() waits for the thread
+--   of the library, and when it comes just before that thread goes to sleep,
+--   the thread misses the signal and sleeps the whole wait. Aseprite does not
+--   react until then (up to 1 h with the 3600 of v1.3.1 to v1.3.4).
 -- * Sessions that die young count as flaps and back off exponentially
 --   (3 s .. 60 s); a rejection from the server backs off too.
-local WS_AUTO_RECONNECT_WAIT_S = 3600
+local WS_AUTO_RECONNECT_WAIT_S = 1
 local FLAP_SESSION_SECONDS = 10
 local BACKOFF_MAX_SECONDS = 60
 local instance_id = string.format("%x-%x-%x", os.time(), math.random(0, 0x7fffffff),
@@ -9240,21 +9244,21 @@ local function connect()
       minreconnectwait = WS_AUTO_RECONNECT_WAIT_S,
       maxreconnectwait = WS_AUTO_RECONNECT_WAIT_S,
       onreceive = function(mt, data, err)
-        if my_gen ~= generation then
-          -- Event from a socket that has already been superseded; ignore it and
+        if my_gen ~= generation or ws ~= sock then
+          -- Event from a socket that has already been superseded or dropped:
+          -- ignore it, also a command (its caller was told that it failed), and
           -- make sure it is fully closed.
           pcall(function() sock:close() end)
           return
         end
         last_activity = os.time()
         if mt == WebSocketMessageType.OPEN then
-          if opened or ws ~= sock then
-            -- A second OPEN on the same object (or an OPEN for a socket the
-            -- plugin already dropped) is the library's own auto-reconnect;
-            -- only the plugin decides about reconnects.
+          if opened then
+            -- A second OPEN on the same object is the library's own
+            -- auto-reconnect; only the plugin decides about reconnects.
             log("Ignoring library auto-reconnect")
             pcall(function() sock:close() end)
-            if ws == sock then ws = nil end
+            ws = nil
             connected = false
             return
           end
@@ -9278,7 +9282,7 @@ local function connect()
           log("Disconnected from MCP server")
           note_session_end()
           pcall(function() sock:close() end)
-          if ws == sock then ws = nil end
+          ws = nil
         elseif mt == WebSocketMessageType.ERROR then
           connected = false
           note_session_end()
@@ -9289,7 +9293,7 @@ local function connect()
           end
           log("WebSocket error: " .. tostring(err))
           pcall(function() sock:close() end)
-          if ws == sock then ws = nil end
+          ws = nil
         end
       end
     }

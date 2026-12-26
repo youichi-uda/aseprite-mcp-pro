@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.3.5 (2026-12-27)
+
+**Please update if you use 1.3.1 to 1.3.4.** With these versions Aseprite can freeze, for up to an hour, at the moment you close or restart your AI client (Claude, Cursor, ...). If you have to end Aseprite then, changes you had not saved are lost. We saw it on Windows; the cause is the same on macOS and Linux, but we did not see it there.
+
+**How to update:** update both parts, the extension and the server.
+1. Save your pictures and close Aseprite **first**. Then close your AI client. Do it in this order until you have updated.
+2. Replace the `extension` and the `server` folder and run `npm install --production` in `server` (see INSTALL.md).
+
+The freeze is fixed in the extension: a new server with an old extension still has it.
+
+### Fixed
+- **Aseprite froze now and then when the AI client was closed or restarted** (see above).
+- A command that was still waiting in a connection that had ended could run later, after your AI had been told that it failed. It is now dropped.
+- **Web pages can no longer connect to the server.** The server now refuses connections that come from a web page.
+
+### Tested
+- With the official Aseprite 1.3.18.7 on Windows 11, Linux (Ubuntu 22.04) and macOS (Apple silicon, the first test there): all 129 tools, saving and overwriting, updating from 1.3.4, and stopping and starting the server again and again.
+
+### Known limits
+- macOS: `export_layers` and `export_tags_as_sheets` can write two layers or tags to one file when their names differ only in a way macOS does not tell apart in file names, such as `ß` and `ss`, or the same accented letter stored in two ways. Upper and lower case are handled. Give such layers clearly different names.
+
 ## v1.3.4 (2026-12-24)
 
 This version is about work that got lost, or changed, without a word in the answer. Update both parts (extension and server).
