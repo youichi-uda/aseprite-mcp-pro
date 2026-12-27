@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.3.6 (December 2026)
+
+A small update. If you use 1.3.1 to 1.3.4, please read the notes of 1.3.5 below: update in the order given there.
+
+### Fixed
+- **Aseprite could stop connecting when it stayed open for a while without your AI client.** While the server was not running, every attempt to connect left files open, on Linux and macOS, and their number kept growing. After a long time Aseprite could fail to connect even when the server was back. The extension now cleans up after every attempt.
+- **Aseprite connects again sooner after your AI client was restarted.** When the server was gone for more than a few seconds, the extension went round all five ports and could need 15 to 20 seconds to come back to the right one. It now keeps trying the port that worked before, also while it looks at the others. On Windows it also did not notice that a server had ended without saying goodbye (for example when the client was closed by the Task Manager), and waited for up to 20 seconds. It notices within about a second now.
+- **macOS: `export_layers`, `export_tags_as_sheets` and the other exports no longer write two pictures to one file** when two names differ only in a way macOS does not tell apart, such as `ß` and `ss`, or `é` stored as one character and as two. The second one gets a number, as names that differ in upper and lower case do already. File names on Windows and Linux are the same as before.
+- While the extension was looking for the server, the window could stand still for a second now and then, when another program that does not answer uses one of the five ports. It is about 0.2 seconds now.
+- The port you choose in Help → MCP Pro: Settings is kept while the server is away. Before, the extension moved on to the next port after the first failed attempt.
+
+Only the extension has changed. The server has a new version number and is otherwise the same.
+
+**How to update without losing your settings:** copy the new files over the old ones. INSTALL.md used to say "delete the old extension folder" first, but `__pref.lua` in that folder holds your port and your Godot auto-sync settings. If you deleted it in an earlier update, set them again once.
+
+### Tested
+- With the official Aseprite 1.3.18.7 on Windows 11, Linux (Ubuntu 22.04) and macOS (Apple silicon): all 129 tools, a server that ends without a word and comes back 1 to 25 seconds later (connected again within 2.3 seconds every time), and stopping and starting the server 60 times in a row.
+
+### Known limits
+- When the server comes back on **another** port than before, connecting again can still take a while: up to 21.5 seconds in our tests on Windows (24.5 seconds with 1.3.5). This happens, for example, when another program has taken the port in the meantime.
+- Node.js 26: use 26.15.1 or later. Earlier versions of 26 have a security problem in Node.js itself (CVE-2026-143945).
+
 ## v1.3.5 (2026-12-27)
 
 **Please update if you use 1.3.1 to 1.3.4.** With these versions Aseprite can freeze, for up to an hour, at the moment you close or restart your AI client (Claude, Cursor, ...). If you have to end Aseprite then, changes you had not saved are lost. We saw it on Windows; the cause is the same on macOS and Linux, but we did not see it there.

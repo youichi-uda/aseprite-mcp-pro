@@ -49,11 +49,11 @@ _G.MCP_BASE64 = {
 local DEFAULT_PORT = 6515
 local PORT_MIN = 6515
 local PORT_MAX = 6519
-local RECONNECT_INTERVAL_MS = 3000
+local CHECK_INTERVAL_SECONDS = 0.5
 -- If no message (incl. server pings) arrives within this window, treat the
 -- connection as dead and force a reconnect even if no CLOSE/ERROR event fired.
 local STALE_SECONDS = 20
-local VERSION = "1.3.5"
+local VERSION = "1.3.6"
 
 -- State
 local ws = nil
@@ -61,7 +61,7 @@ local connected = false
 local handlers = {}
 local reconnect_timer = nil
 local port = DEFAULT_PORT
-local last_activity = 0
+local quiet_seconds = 0 -- since the last message, see start_health_check
 local plugin_ref = nil
 -- Connection diagnostics for get_server_info (defined with the connection code).
 local connection_info = nil
@@ -1688,9 +1688,284 @@ E0,F6,1,-32 F8,FE,1,-32 FF,FF,1,121 101,12F,2,-1 133,137,2,-1 13A,148,2,-1 14B,1
 A681,A697,2,-1 A723,A72F,2,-1 A733,A76F,2,-1 A77A,A77C,2,-1 A77F,A787,2,-1 A78C,A78C,1,-1 FF41,FF5A,1,-32
 ]]
 
+-- The disk of a Mac also takes "ß" and "ss" for the same name, and a letter
+-- with an accent in one or in two characters: what base.UPPER does not know
+-- about that. First character, then what each one from there on stands for.
+-- Written by server/test/mac-names.py, which also compares it with a real disk.
+base.MAC_NAMES = [[
+B5:39C C0:41+300,41+301,41+302,41+303,41+308,41+30A C7:43+327,45+300,45+301,45+302,45+308,49+300,49+301,49+302,49+308
+D1:4E+303,4F+300,4F+301,4F+302,4F+303,4F+308 D9:55+300,55+301,55+302,55+308,59+301
+DF:53+53,41+300,41+301,41+302,41+303,41+308,41+30A E7:43+327,45+300,45+301,45+302,45+308,49+300,49+301,49+302,49+308
+F1:4E+303,4F+300,4F+301,4F+302,4F+303,4F+308 F9:55+300,55+301,55+302,55+308,59+301
+FF:59+308,41+304,41+304,41+306,41+306,41+328,41+328,43+301,43+301,43+302,43+302,43+307,43+307,43+30C,43+30C,44+30C,
+44+30C
+112:45+304,45+304,45+306,45+306,45+307,45+307,45+328,45+328,45+30C,45+30C,47+302,47+302,47+306,47+306,47+307,47+307,
+47+327,47+327,48+302,48+302 128:49+303,49+303,49+304,49+304,49+306,49+306,49+328,49+328,49+307
+134:4A+302,4A+302,4B+327,4B+327 139:4C+301,4C+301,4C+327,4C+327,4C+30C,4C+30C
+143:4E+301,4E+301,4E+327,4E+327,4E+30C,4E+30C,2BC+4E 14C:4F+304,4F+304,4F+306,4F+306,4F+30B,4F+30B
+154:52+301,52+301,52+327,52+327,52+30C,52+30C,53+301,53+301,53+302,53+302,53+327,53+327,53+30C,53+30C,54+327,54+327,
+54+30C,54+30C
+168:55+303,55+303,55+304,55+304,55+306,55+306,55+30A,55+30A,55+30B,55+30B,55+328,55+328,57+302,57+302,59+302,59+302,
+59+308,5A+301,5A+301,5A+307,5A+307,5A+30C,5A+30C,53 1A0:4F+31B,4F+31B 1AF:55+31B,55+31B 1C5:1C4 1C8:1C7 1CB:1CA
+1CD:41+30C,41+30C,49+30C,49+30C,4F+30C,4F+30C,55+30C,55+30C,55+308+304,55+308+304,55+308+301,55+308+301,55+308+30C,
+55+308+30C,55+308+300,55+308+300 1DE:41+308+304,41+308+304,41+307+304,41+307+304,C6+304,C6+304
+1E6:47+30C,47+30C,4B+30C,4B+30C,4F+328,4F+328,4F+328+304,4F+328+304,1B7+30C,1B7+30C,4A+30C 1F2:1F1 1F4:47+301,47+301
+1F8:4E+300,4E+300,41+30A+301,41+30A+301,C6+301,C6+301,D8+301,D8+301,41+30F,41+30F,41+311,41+311,45+30F,45+30F,45+311,
+45+311,49+30F,49+30F,49+311,49+311,4F+30F,4F+30F,4F+311,4F+311,52+30F,52+30F,52+311,52+311,55+30F,55+30F,55+311,55+311,
+53+326,53+326,54+326,54+326 21E:48+30C,48+30C
+226:41+307,41+307,45+327,45+327,4F+308+304,4F+308+304,4F+303+304,4F+303+304,4F+307,4F+307,4F+307+304,4F+307+304,59+304,
+59+304 340:300,301 343:313,308+301,399 374:2B9 37E:3B,3F3 385:A8+301,391+301,B7,395+301,397+301,399+301 38C:39F+301
+38E:3A5+301,3A9+301,399+308+301 3AA:399+308,3A5+308,391+301,395+301,397+301,399+301,3A5+308+301 3C2:3A3
+3CA:399+308,3A5+308,39F+301,3A5+301,3A9+301 3D0:392,398 3D3:3D2+301,3D2+308,3A6,3A0 3F0:39A,3A1 3F4:398,395
+400:415+300,415+308 403:413+301 407:406+308 40C:41A+301,418+300,423+306 419:418+306 439:418+306 450:415+300,415+308
+453:413+301 457:406+308 45C:41A+301,418+300,423+306 476:474+30F,474+30F 4C1:416+306,416+306
+4D0:410+306,410+306,410+308,410+308 4D6:415+306,415+306 4DA:4D8+308,4D8+308,416+308,416+308,417+308,417+308
+4E2:418+304,418+304,418+308,418+308,41E+308,41E+308
+4EA:4E8+308,4E8+308,42D+308,42D+308,423+304,423+304,423+308,423+308,423+30B,423+30B,427+308,427+308
+4F8:42B+308,42B+308 524:525 526:527 528:529 52A:52B 52C:52D 52E:52F 587:535+552
+622:627+653,627+654,648+654,627+655,64A+654 6C0:6D5+654 6C2:6C1+654 6D3:6D2+654 929:928+93C 931:930+93C 934:933+93C
+958:915+93C,916+93C,917+93C,91C+93C,921+93C,922+93C,92B+93C,92F+93C 9CB:9C7+9BE,9C7+9D7 9DC:9A1+9BC,9A2+9BC
+9DF:9AF+9BC A33:A32+A3C A36:A38+A3C A59:A16+A3C,A17+A3C,A1C+A3C A5E:A2B+A3C B48:B47+B56 B4B:B47+B3E,B47+B57
+B5C:B21+B3C,B22+B3C B94:B92+BD7 BCA:BC6+BBE,BC7+BBE,BC6+BD7 C48:C46+C56 CC0:CBF+CD5 CC7:CC6+CD5,CC6+CD6
+CCA:CC6+CC2,CC6+CC2+CD5 D4A:D46+D3E,D47+D3E,D46+D57 DDA:DD9+DCA DDC:DD9+DCF,DD9+DCF+DCA,DD9+DDF F43:F42+FB7
+F4D:F4C+FB7 F52:F51+FB7 F57:F56+FB7 F5C:F5B+FB7 F69:F40+FB5 F73:F71+F72 F75:F71+F74,FB2+F80 F78:FB3+F80 F81:F71+F80
+F93:F92+FB7 F9D:F9C+FB7 FA2:FA1+FB7 FA7:FA6+FB7 FAC:FAB+FB7 FB9:F90+FB5 1026:1025+102E 10C7:2D27 10CD:2D2D
+13F8:13F0,13F1,13F2,13F3,13F4,13F5 1B06:1B05+1B35 1B08:1B07+1B35 1B0A:1B09+1B35 1B0C:1B0B+1B35 1B0E:1B0D+1B35
+1B12:1B11+1B35 1B3B:1B3A+1B35 1B3D:1B3C+1B35 1B40:1B3E+1B35,1B3F+1B35 1B43:1B42+1B35
+1C80:412,414,41E,421,422,422,42A,462,A64A,1C8A
+1C90:10D0,10D1,10D2,10D3,10D4,10D5,10D6,10D7,10D8,10D9,10DA,10DB,10DC,10DD,10DE,10DF,10E0,10E1,10E2,10E3,10E4,10E5,
+10E6,10E7,10E8,10E9,10EA,10EB,10EC,10ED,10EE,10EF,10F0,10F1,10F2,10F3,10F4,10F5,10F6,10F7,10F8,10F9,10FA
+1CBD:10FD,10FE,10FF
+1E00:41+325,41+325,42+307,42+307,42+323,42+323,42+331,42+331,43+327+301,43+327+301,44+307,44+307,44+323,44+323,44+331,
+44+331,44+327,44+327,44+32D,44+32D,45+304+300,45+304+300,45+304+301,45+304+301,45+32D,45+32D,45+330,45+330,45+327+306,
+45+327+306,46+307,46+307,47+304,47+304,48+307,48+307,48+323,48+323,48+308,48+308,48+327,48+327,48+32E,48+32E,49+330,
+49+330,49+308+301,49+308+301,4B+301,4B+301,4B+323,4B+323,4B+331,4B+331,4C+323,4C+323,4C+323+304,4C+323+304,4C+331,
+4C+331,4C+32D,4C+32D,4D+301,4D+301,4D+307,4D+307,4D+323,4D+323,4E+307,4E+307,4E+323,4E+323,4E+331,4E+331,4E+32D,4E+32D,
+4F+303+301,4F+303+301,4F+303+308,4F+303+308,4F+304+300,4F+304+300,4F+304+301,4F+304+301,50+301,50+301,50+307,50+307,
+52+307,52+307,52+323,52+323,52+323+304,52+323+304,52+331,52+331,53+307,53+307,53+323,53+323,53+301+307,53+301+307,
+53+30C+307,53+30C+307,53+323+307,53+323+307,54+307,54+307,54+323,54+323,54+331,54+331,54+32D,54+32D,55+324,55+324,
+55+330,55+330,55+32D,55+32D,55+303+301,55+303+301,55+304+308,55+304+308,56+303,56+303,56+323,56+323,57+300,57+300,
+57+301,57+301,57+308,57+308,57+307,57+307,57+323,57+323,58+307,58+307,58+308,58+308,59+307,59+307,5A+302,5A+302,5A+323,
+5A+323,5A+331,5A+331,48+331,54+308,57+30A,59+30A,41+2BE,53+307 1E9E:53+53
+1EA0:41+323,41+323,41+309,41+309,41+302+301,41+302+301,41+302+300,41+302+300,41+302+309,41+302+309,41+302+303,
+41+302+303,41+323+302,41+323+302,41+306+301,41+306+301,41+306+300,41+306+300,41+306+309,41+306+309,41+306+303,
+41+306+303,41+323+306,41+323+306,45+323,45+323,45+309,45+309,45+303,45+303,45+302+301,45+302+301,45+302+300,45+302+300,
+45+302+309,45+302+309,45+302+303,45+302+303,45+323+302,45+323+302,49+309,49+309,49+323,49+323,4F+323,4F+323,4F+309,
+4F+309,4F+302+301,4F+302+301,4F+302+300,4F+302+300,4F+302+309,4F+302+309,4F+302+303,4F+302+303,4F+323+302,4F+323+302,
+4F+31B+301,4F+31B+301,4F+31B+300,4F+31B+300,4F+31B+309,4F+31B+309,4F+31B+303,4F+31B+303,4F+31B+323,4F+31B+323,55+323,
+55+323,55+309,55+309,55+31B+301,55+31B+301,55+31B+300,55+31B+300,55+31B+309,55+31B+309,55+31B+303,55+31B+303,
+55+31B+323,55+31B+323,59+300,59+300,59+323,59+323,59+309,59+309,59+303,59+303
+1F00:391+313,391+314,391+313+300,391+314+300,391+313+301,391+314+301,391+313+342,391+314+342,391+313,391+314,
+391+313+300,391+314+300,391+313+301,391+314+301,391+313+342,391+314+342,395+313,395+314,395+313+300,395+314+300,
+395+313+301,395+314+301 1F18:395+313,395+314,395+313+300,395+314+300,395+313+301,395+314+301
+1F20:397+313,397+314,397+313+300,397+314+300,397+313+301,397+314+301,397+313+342,397+314+342,397+313,397+314,
+397+313+300,397+314+300,397+313+301,397+314+301,397+313+342,397+314+342,399+313,399+314,399+313+300,399+314+300,
+399+313+301,399+314+301,399+313+342,399+314+342,399+313,399+314,399+313+300,399+314+300,399+313+301,399+314+301,
+399+313+342,399+314+342,39F+313,39F+314,39F+313+300,39F+314+300,39F+313+301,39F+314+301
+1F48:39F+313,39F+314,39F+313+300,39F+314+300,39F+313+301,39F+314+301
+1F50:3A5+313,3A5+314,3A5+313+300,3A5+314+300,3A5+313+301,3A5+314+301,3A5+313+342,3A5+314+342 1F59:3A5+314
+1F5B:3A5+314+300 1F5D:3A5+314+301
+1F5F:3A5+314+342,3A9+313,3A9+314,3A9+313+300,3A9+314+300,3A9+313+301,3A9+314+301,3A9+313+342,3A9+314+342,3A9+313,
+3A9+314,3A9+313+300,3A9+314+300,3A9+313+301,3A9+314+301,3A9+313+342,3A9+314+342,391+300,391+301,395+300,395+301,
+397+300,397+301,399+300,399+301,39F+300,39F+301,3A5+300,3A5+301,3A9+300,3A9+301
+1F80:391+313+399,391+314+399,391+313+300+399,391+314+300+399,391+313+301+399,391+314+301+399,391+313+342+399,
+391+314+342+399,391+313+399,391+314+399,391+313+300+399,391+314+300+399,391+313+301+399,391+314+301+399,
+391+313+342+399,391+314+342+399,397+313+399,397+314+399,397+313+300+399,397+314+300+399,397+313+301+399,
+397+314+301+399,397+313+342+399,397+314+342+399,397+313+399,397+314+399,397+313+300+399,397+314+300+399,
+397+313+301+399,397+314+301+399,397+313+342+399,397+314+342+399,3A9+313+399,3A9+314+399,3A9+313+300+399,
+3A9+314+300+399,3A9+313+301+399,3A9+314+301+399,3A9+313+342+399,3A9+314+342+399,3A9+313+399,3A9+314+399,
+3A9+313+300+399,3A9+314+300+399,3A9+313+301+399,3A9+314+301+399,3A9+313+342+399,3A9+314+342+399,391+306,391+304,
+391+300+399,391+399,391+301+399 1FB6:391+342,391+342+399,391+306,391+304,391+300,391+301,391+399 1FBE:399
+1FC1:A8+342,397+300+399,397+399,397+301+399
+1FC6:397+342,397+342+399,395+300,395+301,397+300,397+301,397+399,1FBF+300,1FBF+301,1FBF+342,399+306,399+304,
+399+308+300,399+308+301 1FD6:399+342,399+308+342,399+306,399+304,399+300,399+301
+1FDD:1FFE+300,1FFE+301,1FFE+342,3A5+306,3A5+304,3A5+308+300,3A5+308+301,3A1+313,3A1+314,3A5+342,3A5+308+342,3A5+306,
+3A5+304,3A5+300,3A5+301,3A1+314,A8+300,A8+301,60 1FF2:3A9+300+399,3A9+399,3A9+301+399
+1FF6:3A9+342,3A9+342+399,39F+300,39F+301,3A9+300,3A9+301,3A9+399,B4 2000:2002,2003 2126:3A9 212A:4B,41+30A
+219A:2190+338,2192+338 21AE:2194+338 21CD:21D0+338,21D4+338,21D2+338 2204:2203+338 2209:2208+338 220C:220B+338
+2224:2223+338 2226:2225+338 2241:223C+338 2244:2243+338 2247:2245+338 2249:2248+338 2260:3D+338 2262:2261+338
+226D:224D+338,3C+338,3E+338,2264+338,2265+338 2274:2272+338,2273+338 2278:2276+338,2277+338 2280:227A+338,227B+338
+2284:2282+338,2283+338 2288:2286+338,2287+338 22AC:22A2+338,22A8+338,22A9+338,22AB+338
+22E0:227C+338,227D+338,2291+338,2292+338 22EA:22B2+338,22B3+338,22B4+338,22B5+338 2329:3008,3009 2ADC:2ADD+338
+2C2F:2C5F 2C70:252 2C7E:23F,240 2CEB:2CEC 2CED:2CEE 2CF2:2CF3 304C:304B+3099 304E:304D+3099 3050:304F+3099
+3052:3051+3099 3054:3053+3099 3056:3055+3099 3058:3057+3099 305A:3059+3099 305C:305B+3099 305E:305D+3099
+3060:305F+3099 3062:3061+3099 3065:3064+3099 3067:3066+3099 3069:3068+3099 3070:306F+3099,306F+309A
+3073:3072+3099,3072+309A 3076:3075+3099,3075+309A 3079:3078+3099,3078+309A 307C:307B+3099,307B+309A 3094:3046+3099
+309E:309D+3099 30AC:30AB+3099 30AE:30AD+3099 30B0:30AF+3099 30B2:30B1+3099 30B4:30B3+3099 30B6:30B5+3099
+30B8:30B7+3099 30BA:30B9+3099 30BC:30BB+3099 30BE:30BD+3099 30C0:30BF+3099 30C2:30C1+3099 30C5:30C4+3099
+30C7:30C6+3099 30C9:30C8+3099 30D0:30CF+3099,30CF+309A 30D3:30D2+3099,30D2+309A 30D6:30D5+3099,30D5+309A
+30D9:30D8+3099,30D8+309A 30DC:30DB+3099,30DB+309A 30F4:30A6+3099 30F7:30EF+3099,30F0+3099,30F1+3099,30F2+3099
+30FE:30FD+3099 A660:A661 A698:A699 A69A:A69B A78D:265 A790:A791 A792:A793 A796:A797 A798:A799 A79A:A79B A79C:A79D
+A79E:A79F A7A0:A7A1 A7A2:A7A3 A7A4:A7A5 A7A6:A7A7 A7A8:A7A9 A7AA:266,25C,261,26C,26A A7B0:29E,287,29D,AB53,A7B5
+A7B6:A7B7 A7B8:A7B9 A7BA:A7BB A7BC:A7BD A7BE:A7BF A7C0:A7C1 A7C2:A7C3 A7C4:A794,282,1D8E,A7C8 A7C9:A7CA A7CB:264,A7CD
+A7D0:A7D1 A7D6:A7D7 A7D8:A7D9 A7DA:A7DB A7DC:19B A7F5:A7F6
+AB70:13A0,13A1,13A2,13A3,13A4,13A5,13A6,13A7,13A8,13A9,13AA,13AB,13AC,13AD,13AE,13AF,13B0,13B1,13B2,13B3,13B4,13B5,
+13B6,13B7,13B8,13B9,13BA,13BB,13BC,13BD,13BE,13BF,13C0,13C1,13C2,13C3,13C4,13C5,13C6,13C7,13C8,13C9,13CA,13CB,13CC,
+13CD,13CE,13CF,13D0,13D1,13D2,13D3,13D4,13D5,13D6,13D7,13D8,13D9,13DA,13DB,13DC,13DD,13DE,13DF,13E0,13E1,13E2,13E3,
+13E4,13E5,13E6,13E7,13E8,13E9,13EA,13EB,13EC,13ED,13EE,13EF
+F900:8C48,66F4,8ECA,8CC8,6ED1,4E32,53E5,9F9C,9F9C,5951,91D1,5587,5948,61F6,7669,7F85,863F,87BA,88F8,908F,6A02,6D1B,
+70D9,73DE,843D,916A,99F1,4E82,5375,6B04,721B,862D,9E1E,5D50,6FEB,85CD,8964,62C9,81D8,881F,5ECA,6717,6D6A,72FC,90CE,
+4F86,51B7,52DE,64C4,6AD3,7210,76E7,8001,8606,865C,8DEF,9732,9B6F,9DFA,788C,797F,7DA0,83C9,9304,9E7F,8AD6,58DF,5F04,
+7C60,807E,7262,78CA,8CC2,96F7,58D8,5C62,6A13,6DDA,6F0F,7D2F,7E37,964B,52D2,808B,51DC,51CC,7A1C,7DBE,83F1,9675,8B80,
+62CF,6A02,8AFE,4E39,5BE7,6012,7387,7570,5317,78FB,4FBF,5FA9,4E0D,6CCC,6578,7D22,53C3,585E,7701,8449,8AAA,6BBA,8FB0,
+6C88,62FE,82E5,63A0,7565,4EAE,5169,51C9,6881,7CE7,826F,8AD2,91CF,52F5,5442,5973,5EEC,65C5,6FFE,792A,95AD,9A6A,9E97,
+9ECE,529B,66C6,6B77,8F62,5E74,6190,6200,649A,6F23,7149,7489,79CA,7DF4,806F,8F26,84EE,9023,934A,5217,52A3,54BD,70C8,
+88C2,8AAA,5EC9,5FF5,637B,6BAE,7C3E,7375,4EE4,56F9,5BE7,5DBA,601C,73B2,7469,7F9A,8046,9234,96F6,9748,9818,4F8B,79AE,
+91B4,96B8,60E1,4E86,50DA,5BEE,5C3F,6599,6A02,71CE,7642,84FC,907C,9F8D,6688,962E,5289,677B,67F3,6D41,6E9C,7409,7559,
+786B,7D10,985E,516D,622E,9678,502B,5D19,6DEA,8F2A,5F8B,6144,6817,7387,9686,5229,540F,5C65,6613,674E,68A8,6CE5,7406,
+75E2,7F79,88CF,88E1,91CC,96E2,533F,6EBA,541D,71D0,7498,85FA,96A3,9C57,9E9F,6797,6DCB,81E8,7ACB,7B20,7C92,72C0,7099,
+8B58,4EC0,8336,523A,5207,5EA6,62D3,7CD6,5B85,6D1E,66B4,8F3B,884C,964D,898B,5ED3,5140,55C0 FA10:585A FA12:6674
+FA15:51DE,732A,76CA,793C,795E,7965,798F,9756,7CBE,7FBD FA20:8612 FA22:8AF8 FA25:9038,90FD
+FA2A:98EF,98FC,9928,9DB4,90DE,96B7,4FAE,50E7,514D,52C9,52E4,5351,559D,5606,5668,5840,58A8,5C64,5C6E,6094,6168,618E,
+61F2,654F,65E2,6691,6885,6D77,6E1A,6F22,716E,722B,7422,7891,793E,7949,7948,7950,7956,795D,798D,798E,7A40,7A81,7BC0,
+7DF4,7E09,7E41,7F72,8005,81ED,8279,8279,8457,8910,8996,8B01,8B39,8CD3,8D08,8FB6,9038,96E3,97FF,983B,6075,242EE,8218
+FA70:4E26,51B5,5168,4F80,5145,5180,52C7,52FA,559D,5555,5599,55E2,585A,58B3,5944,5954,5A62,5B28,5ED2,5ED9,5F69,5FAD,
+60D8,614E,6108,618E,6160,61F2,6234,63C4,641C,6452,6556,6674,6717,671B,6756,6B79,6BBA,6D41,6EDB,6ECB,6F22,701E,716E,
+77A7,7235,72AF,732A,7471,7506,753B,761D,761F,76CA,76DB,76F4,774A,7740,78CC,7AB1,7BC0,7C7B,7D5B,7DF4,7F3E,8005,8352,
+83EF,8779,8941,8986,8996,8ABF,8AF8,8ACB,8B01,8AFE,8AED,8B39,8B8A,8D08,8F38,9072,9199,9276,967C,96E3,9756,97DB,97FF,
+980B,983B,9B12,9F9C,2284A,22844,233D5,3B9D,4018,4039,25249,25CD0,27ED3,9F43,9F8E
+FB00:46+46,46+49,46+4C,46+46+49,46+46+4C,53+54,53+54 FB13:544+546,544+535,544+53B,54E+546,544+53D FB1D:5D9+5B4
+FB1F:5F2+5B7
+FB2A:5E9+5C1,5E9+5C2,5E9+5BC+5C1,5E9+5BC+5C2,5D0+5B7,5D0+5B8,5D0+5BC,5D1+5BC,5D2+5BC,5D3+5BC,5D4+5BC,5D5+5BC,5D6+5BC
+FB38:5D8+5BC,5D9+5BC,5DA+5BC,5DB+5BC,5DC+5BC FB3E:5DE+5BC FB40:5E0+5BC,5E1+5BC FB43:5E3+5BC,5E4+5BC
+FB46:5E6+5BC,5E7+5BC,5E8+5BC,5E9+5BC,5EA+5BC,5D5+5B9,5D1+5BF,5DB+5BF,5E4+5BF
+10400:10428,10429,1042A,1042B,1042C,1042D,1042E,1042F,10430,10431,10432,10433,10434,10435,10436,10437,10438,10439,
+1043A,1043B,1043C,1043D,1043E,1043F,10440,10441,10442,10443,10444,10445,10446,10447,10448,10449,1044A,1044B,1044C,
+1044D,1044E,1044F
+104B0:104D8,104D9,104DA,104DB,104DC,104DD,104DE,104DF,104E0,104E1,104E2,104E3,104E4,104E5,104E6,104E7,104E8,104E9,
+104EA,104EB,104EC,104ED,104EE,104EF,104F0,104F1,104F2,104F3,104F4,104F5,104F6,104F7,104F8,104F9,104FA,104FB
+10570:10597,10598,10599,1059A,1059B,1059C,1059D,1059E,1059F,105A0,105A1
+1057C:105A3,105A4,105A5,105A6,105A7,105A8,105A9,105AA,105AB,105AC,105AD,105AE,105AF,105B0,105B1
+1058C:105B3,105B4,105B5,105B6,105B7,105B8,105B9 10594:105BB,105BC 105C9:105D2+307 105E4:105DA+307
+10C80:10CC0,10CC1,10CC2,10CC3,10CC4,10CC5,10CC6,10CC7,10CC8,10CC9,10CCA,10CCB,10CCC,10CCD,10CCE,10CCF,10CD0,10CD1,
+10CD2,10CD3,10CD4,10CD5,10CD6,10CD7,10CD8,10CD9,10CDA,10CDB,10CDC,10CDD,10CDE,10CDF,10CE0,10CE1,10CE2,10CE3,10CE4,
+10CE5,10CE6,10CE7,10CE8,10CE9,10CEA,10CEB,10CEC,10CED,10CEE,10CEF,10CF0,10CF1,10CF2
+10D50:10D70,10D71,10D72,10D73,10D74,10D75,10D76,10D77,10D78,10D79,10D7A,10D7B,10D7C,10D7D,10D7E,10D7F,10D80,10D81,
+10D82,10D83,10D84,10D85 1109A:11099+110BA 1109C:1109B+110BA 110AB:110A5+110BA 1112E:11131+11127,11132+11127
+1134B:11347+1133E,11347+11357 11383:11382+113C9 11385:11384+113BB 1138E:1138B+113C2 11391:11390+113C9
+113C5:113C2+113C2 113C7:113C2+113B8,113C2+113C9 114BB:114B9+114BA,114B9+114B0 114BE:114B9+114BD
+115BA:115B8+115AF,115B9+115AF
+118A0:118C0,118C1,118C2,118C3,118C4,118C5,118C6,118C7,118C8,118C9,118CA,118CB,118CC,118CD,118CE,118CF,118D0,118D1,
+118D2,118D3,118D4,118D5,118D6,118D7,118D8,118D9,118DA,118DB,118DC,118DD,118DE,118DF 11938:11935+11930
+16121:1611E+1611E,1611E+16129,1611E+1611F,16129+1611F,1611E+16120,1611E+1611E+1611F,1611E+16129+1611F,
+1611E+1611E+16120 16D68:16D67+16D67,16D63+16D67,16D63+16D67+16D67
+16E40:16E60,16E61,16E62,16E63,16E64,16E65,16E66,16E67,16E68,16E69,16E6A,16E6B,16E6C,16E6D,16E6E,16E6F,16E70,16E71,
+16E72,16E73,16E74,16E75,16E76,16E77,16E78,16E79,16E7A,16E7B,16E7C,16E7D,16E7E,16E7F
+1D15E:1D157+1D165,1D158+1D165,1D158+1D165+1D16E,1D158+1D165+1D16F,1D158+1D165+1D170,1D158+1D165+1D171,
+1D158+1D165+1D172
+1D1BB:1D1B9+1D165,1D1BA+1D165,1D1B9+1D165+1D16E,1D1BA+1D165+1D16E,1D1B9+1D165+1D16F,1D1BA+1D165+1D16F
+1E900:1E922,1E923,1E924,1E925,1E926,1E927,1E928,1E929,1E92A,1E92B,1E92C,1E92D,1E92E,1E92F,1E930,1E931,1E932,1E933,
+1E934,1E935,1E936,1E937,1E938,1E939,1E93A,1E93B,1E93C,1E93D,1E93E,1E93F,1E940,1E941,1E942,1E943
+2F800:4E3D,4E38,4E41,20122,4F60,4FAE,4FBB,5002,507A,5099,50E7,50CF,349E,2063A,514D,5154,5164,5177,2051C,34B9,5167,518D,
+2054B,5197,51A4,4ECC,51AC,51B5,291DF,51F5,5203,34DF,523B,5246,5272,5277,3515,52C7,52C9,52E4,52FA,5305,5306,5317,5349,
+5351,535A,5373,537D,537F,537F,537F,20A2C,7070,53CA,53DF,20B63,53EB,53F1,5406,549E,5438,5448,5468,54A2,54F6,5510,5553,
+5563,5584,5584,5599,55AB,55B3,55C2,5716,5606,5717,5651,5674,5207,58EE,57CE,57F4,580D,578B,5832,5831,58AC,214E4,58F2,
+58F7,5906,591A,5922,5962,216A8,216EA,59EC,5A1B,5A27,59D8,5A66,36EE,36FC,5B08,5B3E,5B3E,219C8,5BC3,5BD8,5BE7,5BF3,21B18,
+5BFF,5C06,5F53,5C22,3781,5C60,5C6E,5CC0,5C8D,21DE4,5D43,21DE6,5D6E,5D6B,5D7C,5DE1,5DE2,382F,5DFD,5E28,5E3D,5E69,3862,
+22183,387C,5EB0,5EB3,5EB6,5ECA,2A392,5EFE,22331,22331,8201,5F22,5F22,38C7,232B8,261DA,5F62,5F6B,38E3,5F9A,5FCD,5FD7,
+5FF9,6081,393A,391C,6094,226D4,60C7,6148,614C,614E,614C,617A,618E,61B2,61A4,61AF,61DE,61F2,61F6,6210,621B,625D,62B1,
+62D4,6350,22B0C,633D,62FC,6368,6383,63E4,22BF1,6422,63C5,63A9,3A2E,6469,647E,649D,6477,3A6C,654F,656C,2300A,65E3,66F8,
+6649,3B19,6691,3B08,3AE4,5192,5195,6700,669C,80AD,43D9,6717,671B,6721,675E,6753,233C3,3B49,67FA,6785,6852,6885,2346D,
+688E,681F,6914,3B9D,6942,69A3,69EA,6AA8,236A3,6ADB,3C18,6B21,238A7,6B54,3C4E,6B72,6B9F,6BBA,6BBB,23A8D,21D0B,23AFA,
+6C4E,23CBC,6CBF,6CCD,6C67,6D16,6D3E,6D77,6D41,6D69,6D78,6D85,23D1E,6D34,6E2F,6E6E,3D33,6ECB,6EC7,23ED1,6DF9,6F6E,23F5E,
+23F8E,6FC6,7039,701E,701B,3D96,704A,707D,7077,70AD,20525,7145,24263,719C,243AB,7228,7235,7250,24608,7280,7295,24735,
+24814,737A,738B,3EAC,73A5,3EB8,3EB8,7447,745C,7471,7485,74CA,3F1B,7524,24C36,753E,24C92,7570,2219F,7610,24FA1,24FB8,
+25044,3FFC,4008,76F4,250F3,250F2,25119,25133,771E,771F,771F,774A,4039,778B,4046,4096,2541D,784E,788C,78CC,40E3,25626,
+7956,2569A,256C5,798F,79EB,412F,7A40,7A4A,7A4F,2597C,25AA7,25AA7,7AEE,4202,25BAB,7BC6,7BC9,4227,25C80,7CD2,42A0,7CE8,
+7CE3,7D00,25F86,7D63,4301,7DC7,7E02,7E45,4334,26228,26247,4359,262D9,7F7A,2633E,7F95,7FFA,8005,264DA,26523,8060,265A8,
+8070,2335F,43D5,80B2,8103,440B,813E,5AB5,267A7,267B5,23393,2339C,8201,8204,8F9E,446B,8291,828B,829D,52B3,82B1,82B3,
+82BD,82E6,26B3C,82E5,831D,8363,83AD,8323,83BD,83E7,8457,8353,83CA,83CC,83DC,26C36,26D6B,26CD5,452B,84F1,84F3,8516,
+273CA,8564,26F2C,455D,4561,26FB1,270D2,456B,8650,865C,8667,8669,86A9,8688,870E,86E2,8779,8728,876B,8786,45D7,87E1,8801,
+45F9,8860,8863,27667,88D7,88DE,4635,88FA,34BB,278AE,27966,46BE,46C7,8AA0,8AED,8B8A,8C55,27CA8,8CAB,8CC1,8D1B,8D77,
+27F2F,20804,8DCB,8DBC,8DF0,208DE,8ED4,8F38,285D2,285ED,9094,90F1,9111,2872E,911B,9238,92D7,92D8,927C,93F9,9415,28BFA,
+958B,4995,95B7,28D77,49E6,96C3,5DB2,9723,29145,2921A,4A6E,4A76,97E0,2940A,4AB2,29496,980B,980B,9829,295B6,98E2,4B33,
+9929,99A7,99C2,99FE,4BCE,29B30,9B12,9C40,9CFD,4CCE,4CED,9D67,2A0CE,4CF8,2A105,2A20E,2A291,9EBB,4D56,9EF9,9EFE,9F05,
+9F0F,9F16,9F3B,2A600
+]]
+
+-- The marks that follow a letter: first, how many more, combining class.
+base.MAC_MARKS = [[
+300,20,230 315,0,232 316,3,220 31A,0,232 31B,0,216 31C,4,220 321,1,202 323,3,220 327,1,202 329,10,220 334,4,1
+339,3,220 33D,7,230 345,0,240 346,0,230 347,2,220 34A,2,230 34D,1,220 350,2,230 353,3,220 357,0,230 358,0,232
+359,1,220 35B,0,230 35C,0,233 35D,1,234 35F,0,233 360,1,234 362,0,233 363,12,230 483,4,230 591,0,220 592,3,230
+596,0,220 597,2,230 59A,0,222 59B,0,220 59C,5,230 5A2,5,220 5A8,1,230 5AA,0,220 5AB,1,230 5AD,0,222 5AE,0,228
+5AF,0,230 5B0,0,10 5B1,0,11 5B2,0,12 5B3,0,13 5B4,0,14 5B5,0,15 5B6,0,16 5B7,0,17 5B8,0,18 5B9,1,19 5BB,0,20 5BC,0,21
+5BD,0,22 5BF,0,23 5C1,0,24 5C2,0,25 5C4,0,230 5C5,0,220 5C7,0,18 610,7,230 618,0,30 619,0,31 61A,0,32 64B,0,27
+64C,0,28 64D,0,29 64E,0,30 64F,0,31 650,0,32 651,0,33 652,0,34 653,1,230 655,1,220 657,4,230 65C,0,220 65D,1,230
+65F,0,220 670,0,35 6D6,6,230 6DF,3,230 6E3,0,220 6E4,0,230 6E7,1,230 6EA,0,220 6EB,1,230 6ED,0,220 711,0,36 730,0,230
+731,0,220 732,1,230 734,0,220 735,1,230 737,2,220 73A,0,230 73B,1,220 73D,0,230 73E,0,220 73F,2,230 742,0,220
+743,0,230 744,0,220 745,0,230 746,0,220 747,0,230 748,0,220 749,1,230 7EB,6,230 7F2,0,220 7F3,0,230 7FD,0,220
+816,3,230 81B,8,230 825,2,230 829,4,230 859,2,220 897,1,230 899,2,220 89C,3,230 8CA,4,230 8CF,4,220 8D4,13,230
+8E3,0,220 8E4,1,230 8E6,0,220 8E7,1,230 8E9,0,220 8EA,2,230 8ED,2,220 8F0,0,27 8F1,0,28 8F2,0,29 8F3,2,230 8F6,0,220
+8F7,1,230 8F9,1,220 8FB,4,230 93C,0,7 94D,0,9 951,0,230 952,0,220 953,1,230 9BC,0,7 9CD,0,9 9FE,0,230 A3C,0,7 A4D,0,9
+ABC,0,7 ACD,0,9 B3C,0,7 B4D,0,9 BCD,0,9 C3C,0,7 C4D,0,9 C55,0,84 C56,0,91 CBC,0,7 CCD,0,9 D3B,1,9 D4D,0,9 DCA,0,9
+E38,1,103 E3A,0,9 E48,3,107 EB8,1,118 EBA,0,9 EC8,3,122 F18,1,220 F35,0,220 F37,0,220 F39,0,216 F71,0,129 F72,0,130
+F74,0,132 F7A,3,130 F80,0,130 F82,1,230 F84,0,9 F86,1,230 FC6,0,220 1037,0,7 1039,1,9 108D,0,220 135D,2,230 1714,1,9
+1734,0,9 17D2,0,9 17DD,0,230 18A9,0,228 1939,0,222 193A,0,230 193B,0,220 1A17,0,230 1A18,0,220 1A60,0,9 1A75,7,230
+1A7F,0,220 1AB0,4,230 1AB5,5,220 1ABB,1,230 1ABD,0,220 1ABF,1,220 1AC1,1,230 1AC3,1,220 1AC5,4,230 1ACA,0,220
+1ACB,3,230 1B34,0,7 1B44,0,9 1B6B,0,230 1B6C,0,220 1B6D,6,230 1BAA,1,9 1BE6,0,7 1BF2,1,9 1C37,0,7 1CD0,2,230 1CD4,0,1
+1CD5,4,220 1CDA,1,230 1CDC,3,220 1CE0,0,230 1CE2,6,1 1CED,0,220 1CF4,0,230 1CF8,1,230 1DC0,1,230 1DC2,0,220 1DC3,6,230
+1DCA,0,220 1DCB,1,230 1DCD,0,234 1DCE,0,214 1DCF,0,220 1DD0,0,202 1DD1,36,230 1DF6,0,232 1DF7,1,228 1DF9,0,220
+1DFA,0,218 1DFB,0,230 1DFC,0,233 1DFD,0,220 1DFE,0,230 1DFF,0,220 20D0,1,230 20D2,1,1 20D4,3,230 20D8,2,1 20DB,1,230
+20E1,0,230 20E5,1,1 20E7,0,230 20E8,0,220 20E9,0,230 20EA,1,1 20EC,3,220 20F0,0,230 2CEF,2,230 2D7F,0,9 2DE0,31,230
+302A,0,218 302B,0,228 302C,0,232 302D,0,222 302E,1,224 3099,1,8 A66F,0,230 A674,9,230 A69E,1,230 A6F0,1,230 A806,0,9
+A82C,0,9 A8C4,0,9 A8E0,17,230 A92B,2,220 A953,0,9 A9B3,0,7 A9C0,0,9 AAB0,0,230 AAB2,1,230 AAB4,0,220 AAB7,1,230
+AABE,1,230 AAC1,0,230 AAF6,0,9 ABED,0,9 FB1E,0,26 FE20,6,230 FE27,6,220 FE2E,1,230 101FD,0,220 102E0,0,220 10376,4,230
+10A0D,0,220 10A0F,0,230 10A38,0,230 10A39,0,1 10A3A,0,220 10A3F,0,9 10AE5,0,230 10AE6,0,220 10D24,3,230 10D69,4,230
+10EAB,1,230 10EFD,2,220 10F46,1,220 10F48,2,230 10F4B,0,220 10F4C,0,230 10F4D,3,220 10F82,0,230 10F83,0,220
+10F84,0,230 10F85,0,220 11046,0,9 11070,0,9 1107F,0,9 110B9,0,9 110BA,0,7 11100,2,230 11133,1,9 11173,0,7 111C0,0,9
+111CA,0,7 11235,0,9 11236,0,7 112E9,0,7 112EA,0,9 1133B,1,7 1134D,0,9 11366,6,230 11370,4,230 113CE,2,9 11442,0,9
+11446,0,7 1145E,0,230 114C2,0,9 114C3,0,7 115BF,0,9 115C0,0,7 1163F,0,9 116B6,0,9 116B7,0,7 1172B,0,9 11839,0,9
+1183A,0,7 1193D,1,9 11943,0,7 119E0,0,9 11A34,0,9 11A47,0,9 11A99,0,9 11C3F,0,9 11D42,0,7 11D44,1,9 11D97,0,9
+11F41,1,9 1612F,0,9 16AF0,4,1 16B30,6,230 16FF0,1,6 1BC9E,0,1 1D165,1,216 1D167,2,1 1D16D,0,226 1D16E,4,216
+1D17B,7,220 1D185,4,230 1D18A,1,220 1D1AA,3,230 1D242,2,230 1E000,6,230 1E008,16,230 1E01B,6,230 1E023,1,230
+1E026,4,230 1E08F,0,230 1E130,6,230 1E2AE,0,230 1E2EC,3,230 1E4EC,1,232 1E4EE,0,220 1E4EF,0,230 1E5EE,0,230
+1E5EF,0,220 1E8D0,6,220 1E944,5,230 1E94A,0,7
+]]
+
+base.is_mac = select(2, pcall(function() return app.os.macos end)) == true
+
+function base.fold_mac(name)
+  if not base.mac_names then
+    local names = {}
+    for first, list in base.MAC_NAMES:gsub(",%s+", ","):gmatch("(%x+):([%x%+,]+)") do
+      local c = tonumber(first, 16)
+      for codes in list:gmatch("[^,]+") do
+        names[utf8.char(c)] = codes:gsub("%x+", function(h) return utf8.char(tonumber(h, 16)) end):gsub("%+", "")
+        c = c + 1
+      end
+    end
+    base.mac_names, base.mac_marks = names, {}
+    for first, more, class in base.MAC_MARKS:gmatch("(%x+),(%d+),(%d+)") do
+      first = tonumber(first, 16)
+      for c = first, first + tonumber(more) do base.mac_marks[utf8.char(c)] = tonumber(class) end
+    end
+  end
+  name = name:gsub("[\194-\244][\128-\191]+", function(ch)
+    if ch >= "\u{AC00}" and ch <= "\u{D7A3}" then -- Hangul: the parts of the syllable
+      local n = utf8.codepoint(ch) - 0xAC00
+      return utf8.char(0x1100 + n // 588, 0x1161 + n % 588 // 28) .. (n % 28 > 0 and utf8.char(0x11A7 + n % 28) or "")
+    end
+    return base.mac_names[ch]
+  end)
+  -- Marks of different classes on one letter (an accent above, a dot below)
+  -- mean the same in any order.
+  local out, classes = {}, {}
+  for ch in name:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    local class, i = base.mac_marks[ch] or 0, #out + 1
+    while class > 0 and i > 1 and classes[i - 1] > class do
+      out[i], classes[i] = out[i - 1], classes[i - 1]
+      i = i - 1
+    end
+    out[i], classes[i] = ch, class
+  end
+  return table.concat(out)
+end
+
 -- A file name for comparing: most disks take "Étoile" and "étoile" for the same
 -- file.
 function base.fold(name)
+  if base.is_mac then name = base.fold_mac(name) end
   if not base.upper then
     base.upper = {}
     for a, b, step, add in base.UPPER:gmatch("(%x+),(%x+),(%d),(-?%d+)") do
@@ -9097,6 +9372,8 @@ local function on_message(msg_data)
   -- Aseprite's Console in front of the user.
   local function send(text)
     local sent, why = pcall(function() ws:sendText(text) end)
+    -- A ping would wait for the rest of a large answer (see hunt.look).
+    base.ping_after = os.time() + #text // (1 << 20)
     if not sent then log("The answer was not sent: " .. tostring(why)) end
   end
 
@@ -9150,11 +9427,66 @@ local stale_retries = 0
 -- Port-hunting state: while we have never connected, every failed attempt
 -- rotates to the next port (a dead port errors instantly on normal networking,
 -- so waiting for the stale timer would never hunt). Once a port has carried a
--- session, stick to it across a few failures before rotating — the established
--- server almost always still owns it.
-local sticky_port = nil
-local sticky_fails = 0
+-- session, only that port is tried for STICKY_SECONDS (a client that restarts
+-- its server: another client may have a server on another port). After that
+-- every second attempt goes to it and the others go around, because the server
+-- almost always comes back on the port it had.
+-- Windows needs 2 s to say that nobody listens on a port. A server answers at
+-- once, so the attempts at the other ports are cut short (HUNT_CHECKS).
+local hunt = {
+  STICKY_SECONDS = 9,
+  HUNT_CHECKS = 3,      -- 1 to 1.5 s, in the first round
+  LATER_CHECKS = 7,     -- 3 to 3.5 s: for a slow server, and still short enough
+  FAST_SECONDS = 300,   -- so long after a session one attempt a second,
+  SLOW_INTERVAL = 3,    -- then, and before the first session, every 3 s
+  port = nil,           -- the port that carried the last session
+  other = nil,          -- the last of the other ports that was tried
+  tried = 0,            -- how many attempts there were at other ports
+  lost_at = 0,          -- when that session ended
+  began = 0,            -- when the last attempt began
+  checks = 0,           -- how often start_health_check has seen it unfinished
+  forget = nil,         -- lets go of the socket of the last attempt
+  leaving = nil,        -- the socket that the health check after the next is to close
+  waited = false,       -- whether the next one has been
+}
 local connect_failed = false
+
+-- On Windows the library does not notice a server that is gone without a
+-- goodbye (it does not look for that event), so the connection would count as
+-- open until it is stale. Sending does notice: then CLOSE comes. The answer to
+-- the ping comes from the WebSocket library of the server, whatever its version.
+base.is_windows = select(2, pcall(function() return app.os.windows end)) == true
+base.ping_after = 0
+function hunt.look(now)
+  if base.is_windows and quiet_seconds >= 1 and now >= base.ping_after then
+    pcall(function() ws:sendPing("") end)
+  end
+end
+
+function hunt.leave()
+  local sock = hunt.leaving
+  hunt.leaving = nil
+  if sock then pcall(function() sock:close() end) end
+end
+
+function hunt.next_port()
+  if not hunt.port then
+    advance_port()
+  elseif port ~= hunt.port then
+    port = hunt.port
+  elseif os.time() - hunt.lost_at >= hunt.STICKY_SECONDS then
+    port = hunt.other or port
+    repeat advance_port() until port ~= hunt.port
+    hunt.other = port
+    hunt.tried = hunt.tried + 1
+  end
+end
+
+-- An attempt at another port has had its time.
+function hunt.is_over()
+  if not hunt.port or port == hunt.port then return false end
+  return hunt.checks >= (hunt.tried <= PORT_MAX - PORT_MIN and hunt.HUNT_CHECKS or hunt.LATER_CHECKS)
+end
 -- Aseprite 1.3.19+ (beta, PR aseprite#5965) gates WebSocket creation behind a
 -- per-extension "network" permission prompt. The prompt is modal and runs a
 -- nested UI loop, so timers keep ticking while it is open: never start a
@@ -9182,7 +9514,7 @@ local network_denied = false
 --   react until then (up to 1 h with the 3600 of v1.3.1 to v1.3.4).
 -- * Sessions that die young count as flaps and back off exponentially
 --   (3 s .. 60 s); a rejection from the server backs off too.
-local WS_AUTO_RECONNECT_WAIT_S = 1
+local WS_AUTO_RECONNECT_WAIT_S = 0.2
 local FLAP_SESSION_SECONDS = 10
 local BACKOFF_MAX_SECONDS = 60
 local instance_id = string.format("%x-%x-%x", os.time(), math.random(0, 0x7fffffff),
@@ -9202,6 +9534,7 @@ end
 -- Called when the current session ends (CLOSE/ERROR after OPEN).
 local function note_session_end()
   if opened_at then
+    hunt.lost_at = os.time()
     if os.time() - opened_at < FLAP_SESSION_SECONDS then
       flap_count = flap_count + 1
       next_connect_at = os.time() + backoff_seconds(flap_count)
@@ -9225,8 +9558,19 @@ local function connect()
     pcall(function() ws:close() end)
     ws = nil
   end
+  -- A closed WebSocket keeps files open (on Linux and a Mac two for every
+  -- attempt) until Lua collects it. Aseprite never lets go of `onreceive`, so
+  -- that must not hold the socket. Without this a program may not open any
+  -- more files at some point: on a Mac the limit is usually 256.
+  if hunt.forget then
+    hunt.forget()
+    hunt.forget = nil
+    collectgarbage()
+  end
   connected = false
-  last_activity = os.time()
+  quiet_seconds = 0
+  base.ping_after = 0
+  hunt.began, hunt.checks = os.time(), 0
   generation = generation + 1
   local my_gen = generation
   local opened = false
@@ -9235,6 +9579,7 @@ local function connect()
   log("Connecting to " .. url .. "...")
 
   local sock
+  hunt.forget = function() sock = nil end
   connecting = true
   local ok_ws, ws_err = pcall(function()
     sock = WebSocket {
@@ -9244,6 +9589,7 @@ local function connect()
       minreconnectwait = WS_AUTO_RECONNECT_WAIT_S,
       maxreconnectwait = WS_AUTO_RECONNECT_WAIT_S,
       onreceive = function(mt, data, err)
+        if not sock then return end -- let go of long ago
         if my_gen ~= generation or ws ~= sock then
           -- Event from a socket that has already been superseded or dropped:
           -- ignore it, also a command (its caller was told that it failed), and
@@ -9251,7 +9597,7 @@ local function connect()
           pcall(function() sock:close() end)
           return
         end
-        last_activity = os.time()
+        quiet_seconds = 0
         if mt == WebSocketMessageType.OPEN then
           if opened then
             -- A second OPEN on the same object is the library's own
@@ -9266,8 +9612,8 @@ local function connect()
           opened = true
           opened_at = os.time()
           stale_retries = 0
-          sticky_port = port
-          sticky_fails = 0
+          hunt.port = port
+          hunt.other, hunt.tried = nil, 0
           log("Connected to MCP server (generation " .. my_gen .. ")")
           -- Identify this socket so the server can de-duplicate. Older
           -- servers ignore the notification (no id, no reply).
@@ -9277,11 +9623,22 @@ local function connect()
           end)
         elseif mt == WebSocketMessageType.TEXT then
           on_message(data)
+          -- Nothing arrives while a command runs: that is not silence.
+          quiet_seconds = 0
         elseif mt == WebSocketMessageType.CLOSE then
           connected = false
           log("Disconnected from MCP server")
           note_session_end()
-          pcall(function() sock:close() end)
+          if base.is_windows then
+            -- Not at once: the library begins to connect again at this moment,
+            -- and it forgets a close() that comes just before. Then close()
+            -- waits until Windows gives up that attempt (2 s), and Aseprite
+            -- with it. The health check after the next closes it: that is half
+            -- a second at least.
+            hunt.leaving, hunt.waited = sock, false
+          else
+            pcall(function() sock:close() end)
+          end
           ws = nil
         elseif mt == WebSocketMessageType.ERROR then
           connected = false
@@ -9351,7 +9708,7 @@ on_server_control = function(method, params)
     log("Server rejected this connection (" .. tostring(reason) .. "); retrying in " ..
       backoff_seconds(flap_count) .. " s")
     if reason == "busy" then
-      sticky_port = nil
+      hunt.port = nil
       advance_port()
     end
     generation = generation + 1 -- ignore the rest of this socket's events
@@ -9362,24 +9719,37 @@ end
 
 ----------------------------------------------------------------------
 -- Persistent health check timer (always running)
--- Checks every 3 seconds; if disconnected, attempts reconnect.
+-- Checks twice a second; if disconnected, attempts reconnect.
 -- This handles: server restart, network hiccups, initial connection.
 ----------------------------------------------------------------------
 local health_timer = nil
 
 local function start_health_check()
   if health_timer then return end
+  local last_check = os.time()
   health_timer = Timer {
-    interval = RECONNECT_INTERVAL_MS / 1000.0,
+    interval = CHECK_INTERVAL_SECONDS,
     ontick = function()
-      if network_denied or connecting then return end
       local now = os.time()
+      -- No check runs while Aseprite is busy or the computer sleeps, and what
+      -- arrived meanwhile may still wait: such a time counts as one second.
+      local passed = math.max(0, math.min(1, now - last_check))
+      last_check = now
+      if hunt.leaving then
+        if not hunt.waited then
+          hunt.waited = true
+          return
+        end
+        hunt.leave()
+      end
+      if network_denied or connecting then return end
+      quiet_seconds = quiet_seconds + passed
       if not connected and not ws and now < next_connect_at then
         return -- backing off after flapping or a rejection
       end
-      local stale = (now - last_activity) > STALE_SECONDS
+      local stale = quiet_seconds > STALE_SECONDS
       if connected then
-        -- Server pings keep last_activity fresh; if it goes stale the peer
+        -- Server pings keep quiet_seconds low; if it grows the peer
         -- vanished without a CLOSE/ERROR event — reconnect on the SAME port
         -- (the established server almost always still owns it; under WSL
         -- mirrored networking a dead-port connect hangs instead of erroring, so
@@ -9387,6 +9757,7 @@ local function start_health_check()
         -- Only rotate after several consecutive stale cycles, in case the
         -- server genuinely moved.
         if stale then
+          hunt.lost_at = now
           stale_retries = stale_retries + 1
           if stale_retries >= 3 then
             log("Connection stale repeatedly, trying next port")
@@ -9395,46 +9766,29 @@ local function start_health_check()
           else
             log("Connection stale, reconnecting (same port)")
           end
-          if ws then pcall(function() ws:close() end) end
-          ws = nil
           connected = false
           connect()
+        else
+          hunt.look(now)
         end
       elseif not ws then
+        local fast = hunt.port and now - hunt.lost_at < hunt.FAST_SECONDS
+        if connect_failed and now - hunt.began < (fast and 1 or hunt.SLOW_INTERVAL) then return end
         if connect_failed then
           connect_failed = false
-          if sticky_port == nil or port ~= sticky_port then
-            -- Never had a session (or already off the known-good port): hunt.
-            advance_port()
-          else
-            -- The port that carried our last session refused us; give it a few
-            -- chances (server may be restarting) before rotating away.
-            sticky_fails = sticky_fails + 1
-            if sticky_fails >= 3 then
-              sticky_fails = 0
-              advance_port()
-            end
-          end
+          hunt.next_port()
         end
         connect()
-      elseif stale then
-        -- Stuck mid-connect (no OPEN, no CLOSE/ERROR — WSL mirrored networking
-        -- hangs instead of erroring). Apply the same stickiness as the error
-        -- path: hunt freely until the first session, then prefer the port that
-        -- last carried one.
-        log("Connect attempt stalled")
-        pcall(function() ws:close() end)
-        ws = nil
-        if sticky_port == nil or port ~= sticky_port then
-          advance_port()
-        else
-          sticky_fails = sticky_fails + 1
-          if sticky_fails >= 3 then
-            sticky_fails = 0
-            advance_port()
-          end
+      else
+        hunt.checks = hunt.checks + 1
+        if stale or hunt.is_over() then
+          -- Stuck mid-connect (no OPEN, no CLOSE/ERROR — WSL mirrored networking
+          -- hangs instead of erroring), or an attempt at another port that is
+          -- cut short.
+          if stale then log("Connect attempt stalled") end
+          hunt.next_port()
+          connect()
         end
-        connect()
       end
     end
   }
@@ -9535,6 +9889,7 @@ function init(plugin)
         elseif new_port ~= port then
           port = new_port
           plugin.preferences.port = port
+          hunt.port, hunt.other, hunt.tried, hunt.lost_at = port, nil, 0, os.time()
           log("Port changed to " .. port .. ". Reconnecting...")
           connect()
         end
@@ -9570,6 +9925,7 @@ function exit(plugin)
     health_timer:stop()
     health_timer = nil
   end
+  hunt.leave()
   if ws then
     pcall(function() ws:close() end)
     ws = nil
